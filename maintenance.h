@@ -1,0 +1,91 @@
+#pragma once
+#include <bcrypt.h>
+namespace maintenance {
+enum { Work=2000, Break, Snooze, Ignore, Keys, KeyList, Folder, Changes, Rollback };
+static bool shortcuts=false,rollback=false,news=false;
+static const UINT keys[]={'N','R','T','B'};
+static const wchar_t *history=
+    L"3.5\n"
+    L"• Очистка OLED для ASUS XG27AQDPG, перенос окон и проверка на 10 секунд. Автоочистка включается отдельно.\n"
+    L"• Интервалы работы и отдыха, горячие клавиши, очередь уведомлений.\n"
+    L"• Ежедневные копии данных, история версий и возврат к 3.4.\n\n"
+    L"3.4\nПовторные переключения Alt+Tab больше не вызывают одно и то же напоминание. Исправлены повторы после таймера и переноса напоминаний.\n\n"
+    L"3.3\nПовторяющиеся напоминания по дням.";
+static wstring folder(){
+    wchar_t root[MAX_PATH]={};
+    if(FAILED(SHGetFolderPathW(NULL,CSIDL_LOCAL_APPDATA,NULL,0,root)))return {};
+    wstring s=wstring(root)+L"\\Napominalka";CreateDirectoryW(s.c_str(),NULL);
+    s+=L"\\Backups";CreateDirectoryW(s.c_str(),NULL);return s;
+}
+static volatile LONG exporting=0;
+static DWORD WINAPI backupProc(LPVOID){
+    wstring dir=folder(), dest=dir+L"\\StandReminder-"+DayKey(time(NULL))+L".reg",tmp=dest+L".tmp";
+    wchar_t system[MAX_PATH]={};bool ok=false;
+    if(!dir.empty()&&GetSystemDirectoryW(system,MAX_PATH)){
+        wstring exe=wstring(system)+L"\\reg.exe";
+        wstring cmd=L"\""+exe+L"\" export HKCU\\Software\\StandReminder \""+tmp+L"\" /y";
+        STARTUPINFOW si={sizeof(si)};PROCESS_INFORMATION pi={};
+        if(CreateProcessW(exe.c_str(),cmd.data(),NULL,NULL,FALSE,CREATE_NO_WINDOW|BELOW_NORMAL_PRIORITY_CLASS,NULL,NULL,&si,&pi)){
+            DWORD rc=1;
+            if(WaitForSingleObject(pi.hProcess,60000)==WAIT_OBJECT_0&&GetExitCodeProcess(pi.hProcess,&rc)&&!rc)
+                ok=MoveFileExW(tmp.c_str(),dest.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
+            CloseHandle(pi.hThread);CloseHandle(pi.hProcess);
+        }
+    }
+    if(ok){
+        WIN32_FIND_DATAW f={};HANDLE scan=FindFirstFileW((dir+L"\\StandReminder-????" L"-??" L"-??.reg").c_str(),&f);
+        std::vector<wstring> files;
+        if(scan!=INVALID_HANDLE_VALUE){
+            do{if(!(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))files.push_back(f.cFileName);}while(FindNextFileW(scan,&f));
+            FindClose(scan);
+            std::sort(files.begin(),files.end());
+            for(size_t i=7;i<files.size();i++)DeleteFileW((dir+L"\\"+files[i-7]).c_str());
+        }
+    }
+    InterlockedExchange(&exporting,0);return ok?0:1;
+}
+static void backup(){
+    if(testMode||InterlockedCompareExchange(&exporting,1,0))return;
+    HANDLE t=CreateThread(NULL,0,backupProc,NULL,0,NULL);
+    if(t)CloseHandle(t);else InterlockedExchange(&exporting,0);
+}
+static bool version34(const wstring &path){
+    const BYTE expected[]={0x17,0xbb,0x15,0x66,0x5f,0xfa,0x82,0xd5,0x50,0xa4,0x45,0x38,0x66,0x6b,0x72,0x0a,0xf3,0x19,0xe2,0x61,0x6c,0xda,0xbe,0xde,0x52,0xd8,0xc4,0xfd,0xe4,0x52,0x83,0x91};
+    HANDLE f=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
+    if(f==INVALID_HANDLE_VALUE)return false;
+    DWORD n=0;std::vector<BYTE> bytes(3482624);
+    bool ok=GetFileSize(f,NULL)==bytes.size()&&ReadFile(f,bytes.data(),(DWORD)bytes.size(),&n,NULL)&&n==bytes.size();
+    CloseHandle(f);if(!ok)return false;
+    BCRYPT_ALG_HANDLE alg=nullptr;BCRYPT_HASH_HANDLE hash=nullptr;BYTE digest[32]={};
+    if(BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,NULL,0)!=0)return false;
+    ok=BCryptCreateHash(alg,&hash,NULL,0,NULL,0,0)==0&&BCryptHashData(hash,bytes.data(),n,0)==0&&
+       BCryptFinishHash(hash,digest,sizeof digest,0)==0&&!memcmp(digest,expected,sizeof expected);
+    if(hash)BCryptDestroyHash(hash);
+    BCryptCloseAlgorithmProvider(alg,0);return ok;
+}
+static wstring previous(){wstring dir=folder();return dir.empty()?wstring():dir+L"\\Napominalka-3.4.exe";}
+static void retain(){
+    auto old=ExePath()+L".old",dest=previous();
+    if(!dest.empty()&&version34(old))CopyFileW(old.c_str(),dest.c_str(),FALSE);
+}
+static void disableKeys(){
+    for(int i=0;i<4;i++)UnregisterHotKey(hMain,400+i);
+    shortcuts=false;
+}
+static bool enableKeys(){
+    for(int i=0;i<4;i++)if(!RegisterHotKey(hMain,400+i,MOD_NOREPEAT|MOD_CONTROL|MOD_ALT,keys[i])){
+        for(int j=0;j<i;j++)UnregisterHotKey(hMain,400+j);
+        return false;
+    }
+    shortcuts=true;return true;
+}
+static int minutes(const wchar_t *key,int def,int limit){
+    DWORD v=GetCfg(key,def);return v>=1&&v<=(DWORD)limit?(int)v:def;
+}
+static void load(){
+    WORK_MIN=minutes(L"WorkMinutes",60,480);
+    STAND_MIN=minutes(L"BreakMinutes",5,60);
+    SNOOZE_MIN=minutes(L"SnoozeMinutes",5,120);
+    IGNORE_MIN=minutes(L"RepeatMinutes",15,240);
+}
+}

@@ -25,6 +25,9 @@
 #include <wininet.h>
 #include <dwmapi.h>
 #include <cstring>
+#include <deque>
+#include <mmdeviceapi.h>
+#include <audiopolicy.h>
 using namespace Gdiplus;
 using std::wstring;
 
@@ -33,7 +36,7 @@ static int IGNORE_MIN = 15;             // проигнорировал (был 
 static time_t sittingSince = 0;         // когда последний раз вставал (или запуск)
 static DWORD IGNORE_MS = 60000;         // через сколько исчезает неотвеченное напоминание
 
-enum Kind { P_REMIND, P_DONE, P_QUIT, P_POSDEMO, P_STATS, P_TIMER, P_QUITS, P_GAMES, P_CUSTOM, P_UPDATE };
+enum Kind { P_REMIND, P_DONE, P_QUIT, P_POSDEMO, P_STATS, P_TIMER, P_QUITS, P_GAMES, P_CUSTOM, P_UPDATE, P_OLED, P_NEWS };
 enum { ACT_NONE, ACT_REMIND, ACT_DONE };
 enum { T_MAIN = 1, T_ANIM, T_TOP, T_TICK, T_GAMES = 10, T_NIGHT, T_NIGHT_PREVIEW, T_UPDCHECK, T_DELOLD };
 enum { HIT_NONE = -1, HIT_B0 = 0, HIT_B1 = 1, HIT_B2 = 2, HIT_CLOSE = 9 };
@@ -88,9 +91,9 @@ static HWND hBlack = NULL;              // окно «Чёрный экран» 
 static HWND hMain;
 static Popup *cur = nullptr;
 static time_t dueAt; static int dueAction = ACT_NONE;
-static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false;   // таймер
+static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // напоминание ждёт, пока закроют полноэкранное приложение
-#define APP_VERSION L"3.4"
+#define APP_VERSION L"3.5"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -355,31 +358,42 @@ static wstring DayKey(time_t t) {
     struct tm *m = localtime(&t); wchar_t b[16];
     swprintf(b, 16, L"%04d-%02d-%02d", m->tm_year + 1900, m->tm_mon + 1, m->tm_mday); return b;
 }
+static const wchar_t *MINUTES_KEY = L"Software\\StandReminder\\Minutes";
+static const wchar_t *statKey(const wstring &name){
+    return name.size()>2&&name[1]==L'_'?MINUTES_KEY:STATS_KEY;
+}
 static DWORD StatGet(const wstring &name) {
     DWORD v = 0, sz = sizeof v;
-    if (RegGetValueW(HKEY_CURRENT_USER, STATS_KEY, name.c_str(), RRF_RT_REG_DWORD, NULL, &v, &sz) != ERROR_SUCCESS) return 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, statKey(name), name.c_str(), RRF_RT_REG_DWORD, NULL, &v, &sz) != ERROR_SUCCESS) return 0;
     return v;
 }
 static void StatSet(const wstring &name, DWORD v) {
     HKEY k;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, STATS_KEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, statKey(name), 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
         RegSetValueExW(k, name.c_str(), 0, REG_DWORD, (BYTE *)&v, sizeof v); RegCloseKey(k);
     }
 }
 static time_t lastCountAt = 0;        // когда последний раз засчитали подход
 static bool testMode = false;        // тестовая версия статистику не трогает
+static int stood(const wstring &key) {
+    DWORD count=StatGet(key), tracked=StatGet(L"C_"+key);
+    if(!tracked || tracked>count)return (int)count*5;
+    return (int)StatGet(L"M_"+key)+(int)(count-tracked)*5;
+}
 static void StatAdjustToday(int delta) {
     wstring d = DayKey(time(NULL));
     int today = (int)StatGet(d), nt = std::max(0, today + delta), total = (int)StatGet(L"Total");
-    StatSet(d, (DWORD)nt); StatSet(L"Total", (DWORD)std::max(0, total + (nt - today)));
+    int minutes=stood(d), next=nt==0?0:nt<today?std::max(nt,minutes-(today-nt)*STAND_MIN):minutes+(nt-today)*STAND_MIN;
+    int all=std::max(0,total+nt-today);
+    StatSet(L"M_Total",std::max(0,stood(L"Total")+next-minutes)); StatSet(L"C_Total",all);
+    StatSet(L"M_"+d,next);StatSet(L"C_"+d,nt);
+    StatSet(d,nt);StatSet(L"Total",all);
 }
-static void StatResetAll() { RegDeleteKeyW(HKEY_CURRENT_USER, STATS_KEY); }
+static void StatResetAll() { RegDeleteKeyW(HKEY_CURRENT_USER, STATS_KEY); RegDeleteKeyW(HKEY_CURRENT_USER, MINUTES_KEY); }
 static void StatAddStandUp() {
     lastCountAt = time(NULL);
     if (testMode) return;
-    wstring d = DayKey(time(NULL));
-    StatSet(d, StatGet(d) + 1);
-    StatSet(L"Total", StatGet(L"Total") + 1);
+    StatAdjustToday(1);
 }
 static int StatDays(int days) {      // сумма за последние N дней, включая сегодня
     int sum = 0; time_t now = time(NULL);
@@ -392,7 +406,7 @@ static int StatBestDay() {
     for (DWORD i = 0;; i++) {
         wchar_t name[64]; DWORD nl = 64, type, v, vs = sizeof v;
         if (RegEnumValueW(k, i, name, &nl, NULL, &type, (BYTE *)&v, &vs) != ERROR_SUCCESS) break;
-        if (type == REG_DWORD && wcscmp(name, L"Total") && (int)v > best) best = (int)v;
+        if (type == REG_DWORD && nl==10 && name[4]==L'-' && (int)v > best) best = (int)v;
     }
     RegCloseKey(k); return best;
 }
@@ -1040,7 +1054,6 @@ static void RemCheck() {                       // раз в секунду: чт
         if (r.every && !RepeatOn()) continue;          // повторяющиеся выключены — молчим, но не удаляем
         remFired.insert(r.id); remQueue.push_back(r.id);
         Log(L"Сработало своё напоминание: " + r.text);
-        Chime();
     }
 }
 static time_t RoundUp5(time_t t) { struct tm m = *localtime(&t); m.tm_sec = 0; m.tm_min = (m.tm_min + 4) / 5 * 5; m.tm_isdst = -1; return mktime(&m); }
@@ -1084,10 +1097,17 @@ static void UpdCheck(bool manual) {
     HANDLE t = CreateThread(NULL, 0, UpdCheckThread, NULL, 0, NULL); if (t) CloseHandle(t); else updBusy = false;
 }
 static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); return p; }
+#include "maintenance.h"
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
-    DeleteUrlCacheEntryW(updUrl.c_str());
-    bool ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
+    bool ok=false;
+    if(maintenance::rollback&&maintenance::version34(maintenance::previous()))
+        ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
+    else {
+        DeleteUrlCacheEntryW(updUrl.c_str());
+        ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
+    }
+    if(maintenance::rollback&&ok&&!maintenance::version34(dst)){DeleteFileW(dst.c_str());ok=false;}
     if (ok) {                                       // проверка: это exe и он не обрезан
         HANDLE f = CreateFileW(dst.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         char mz[2] = {}; DWORD n = 0; LARGE_INTEGER sz = {};
@@ -1121,7 +1141,14 @@ static void UpdInstall() {                      // заменить себя н�
     if (mtx) { ReleaseMutex(mtx); CloseHandle(mtx); mtx = NULL; }   // чтобы новая копия смогла запуститься
     wstring cmd = L"\"" + exe + L"\" --updated";
     STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
-    if (CreateProcessW(NULL, &cmd[0], NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    if (!CreateProcessW(exe.c_str(), cmd.data(), NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        bool restored=MoveFileExW(old.c_str(),exe.c_str(),MOVEFILE_REPLACE_EXISTING)!=FALSE;
+        mtx=CreateMutexW(NULL,TRUE,L"StandReminder_SingleInstance");
+        Shell_NotifyIconW(NIM_ADD,&nid);
+        MessageBoxW(hMain,restored?L"Не удалось запустить обновление. Предыдущая версия восстановлена.":L"Не удалось запустить обновление. Файл предыдущей версии сохранён с расширением .old.",L"Напоминалка",MB_TOPMOST|MB_ICONWARNING);
+        return;
+    }
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     DestroyWindow(hMain);
 }
 
@@ -1131,6 +1158,9 @@ static void RepeatLater() {
     Schedule(IGNORE_MIN, ACT_REMIND);
     Log(L"Окно «Пора встать» закрыто без ответа — повтор через " + std::to_wstring(IGNORE_MIN) + L" мин");
 }
+static void ShowPopup(Kind kind);
+static bool blackAuto = false;
+#include "oled.h"
 static wstring showCustomId;
 static void ShowPopup(Kind kind) {
     if (cur && cur->kind == P_REMIND && kind != P_REMIND && kind != P_DONE && kind != P_QUIT)
@@ -1157,11 +1187,11 @@ static void ShowPopup(Kind kind) {
         for (int i = 0; i < 7; i++) p->chartV[i] = (int)StatGet(DayKey(time(NULL) - (time_t)(6 - i) * 86400));
         int today = StatGet(DayKey(time(NULL))), total = (int)StatGet(L"Total"), steps = (int)GetCfg(L"StepsPerDay", 6500);
         p->title = L"Сегодня ты вставал " + Times(today);
-        p->text = Min(today * STAND_MIN) + L" на ногах   ·   серия " + Days(StatStreak()) + L" подряд";
+        p->text = Min(stood(DayKey(time(NULL)))) + L" на ногах   ·   серия " + Days(StatStreak()) + L" подряд";
         p->text2 = L"7 дней:  " + Times(StatDays(7)) + L"   ·   30 дней:  " + Times(StatDays(30)) + L"   ·   всего:  " + std::to_wstring(total) + L"\n"
                    L"Лучший день:  " + Times(StatBestDay()) + L"\n\n"
                    L"Польза за всё время\n"
-                   L"На ногах:  " + Dur(total * STAND_MIN) + L"   ·   ≈ " + Num((int)(total * STAND_MIN * 1.5 + 0.5)) + L" ккал сверх сидения\n"
+                   L"На ногах:  " + Dur(stood(L"Total")) + L"   ·   ≈ " + Num((int)(stood(L"Total") * 1.5 + 0.5)) + L" ккал сверх сидения\n"
                    L"Глаза отдыхали:  " + Times(total) + L"  (≈ " + Dur0(total * 20 / 60) + L" взгляда вдаль)\n"
                    L"Шаги:  " + Num(steps) + L" в день  ≈  " + Km(steps) + L" км,  ≈ " + std::to_wstring((int)(steps * 0.04 + 0.5)) + L" ккал\n\n"
                    L"Программа создана " APP_CREATED;
@@ -1219,6 +1249,22 @@ static void ShowPopup(Kind kind) {
         p->glyph = G_CLOCK; p->c1 = Color(255, 0xF4, 0x72, 0xB6); p->c2 = Color(255, 0xDB, 0x27, 0x77);
         p->nb = 3; p->btn[0] = { {}, L"Через 10 минут", false }; p->btn[1] = { {}, L"Готово", true }; p->btn[2] = { {}, L"Через 1 час", false };
         break; }
+    case P_NEWS:
+        p->title=L"Что нового в версии " APP_VERSION;
+        p->text=L"Уход за OLED и перенос окон, свои интервалы работы и отдыха, горячие клавиши и очередь уведомлений. Добавлены резервные копии и откат версии.";
+        p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
+        p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
+    case P_OLED:
+        p->title = oled::requested ? L"Очистка завершилась?" : oled::warning ? L"Автоочистка через 20 с" : L"Пора очистить пиксели";
+        p->text = oled::requested ? L"Проверьте счётчик в меню ASUS. Подтвердите результат для нового отсчёта." :
+            oled::warning ? L"Чтобы отменить запуск, пошевелите мышью или нажмите клавишу. Экран погаснет примерно на 6 минут." :
+            L"ASUS XG27AQDPG работает около " + HM(oled::elapsed) + L". Очистка займёт примерно 6 минут.";
+        p->glyph = G_CLOCK; p->c1 = Color(255, 0x38, 0xBD, 0xF8); p->c2 = Color(255, 0x25, 0x63, 0xEB);
+        p->nb = oled::warning ? 1 : oled::requested ? 2 : 3;
+        p->btn[0] = { {}, L"Через 30 минут", false };
+        p->btn[1] = { {}, oled::requested ? L"Результат" : L"Очистить", true };
+        p->btn[2] = { {}, L"Уже выполнено", false };
+        break;
     case P_UPDATE:
         p->title = L"Доступна новая версия " + updVersion;
         p->text = L"Сейчас у вас " APP_VERSION L". Обновление займёт несколько секунд, статистика и настройки сохранятся.";
@@ -1255,7 +1301,7 @@ static void ShowPopup(Kind kind) {
     SetWindowPos(p->hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     SetTimer(p->hwnd, T_ANIM, 15, NULL);
     SetTimer(p->hwnd, T_TOP, 1000, NULL);
-    p->autoMs = kind == P_DONE ? DONE_CLOSE_MS : kind == P_REMIND ? IGNORE_MS : kind == P_POSDEMO ? 8000 : kind == P_TIMER ? 120000 : kind == P_QUIT ? 30000 : 0;
+    p->autoMs = kind == P_DONE ? DONE_CLOSE_MS : kind == P_REMIND ? IGNORE_MS : kind == P_POSDEMO ? 8000 : kind == P_TIMER ? 120000 : kind == P_QUIT ? 30000 : (kind==P_NEWS||kind==P_UPDATE||(kind==P_OLED&&!oled::warning)) ? 45000 : 0;
     if (p->autoMs) SetTimer(p->hwnd, T_TICK, 100, NULL);
     if (kind == P_REMIND || kind == P_DONE) {
         if (VoiceOn()) Speak(kind == P_REMIND ? 0 : 1);
@@ -1274,6 +1320,14 @@ static void OnAction(Popup *p, int id) {
     if (kind == P_REMIND && id == HIT_B2) {      // уже постоял: засчитать и сразу отсчитывать час
         StatAddStandUp(); sittingSince = time(NULL);
         DismissAnimated(); Schedule(WORK_MIN, ACT_REMIND); return;
+    }
+    if(kind==P_NEWS){DismissAnimated();if(id==HIT_B1)MessageBoxW(NULL,maintenance::history,L"История изменений",MB_TOPMOST);return;}
+    if (kind == P_OLED) {
+        DismissAnimated();
+        oled::lastNotice=GetTickCount64();
+        if (id==HIT_B1 || id==HIT_B2) oled::command(oled::requested||id==HIT_B2?oled::Done:oled::Start);
+        else if(!oled::requested)oled::command(oled::Later);
+        return;
     }
     if (kind == P_UPDATE) { DismissAnimated(); if (id == HIT_B1) UpdStartDownload(); return; }
     if (kind == P_TIMER && id == HIT_B0) { DismissAnimated(); StartTimer(timerFiredMin); return; }
@@ -1349,6 +1403,13 @@ static LRESULT CALLBACK PopupProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             Render(p);
             if (el >= 1) { KillTimer(h, T_ANIM); if (p->closing) DestroyWindow(h); }
         } else if (wp == T_TOP) {
+            if(!p->closing&&cur==p&&(p->kind==P_NEWS||p->kind==P_UPDATE)&&ShouldDefer()){
+                if(p->kind==P_NEWS)maintenance::news=true;else updPopupPending=true;
+                DismissAnimated();return 0;
+            }
+            if (!p->closing && cur==p && p->kind==P_OLED && (ShouldDefer()||!gamesNow.empty()||DisplayRequired())) {
+                oled::lastNotice=0;DismissAnimated();return 0;
+            }
             // Убираем уже показанное окно без повторной постановки в очередь.
             if (!p->closing && !p->dragging && cur == p && (p->kind == P_REMIND || p->kind == P_DONE) && ShouldDefer()) {
                 bool remind = p->kind == P_REMIND;
@@ -1413,7 +1474,7 @@ static HICON MakeBlackIcon(int sz) {
     g.FillEllipse(&b, cx - mr + mr * 0.55f, cy - mr - mr * 0.25f, mr * 2, mr * 2);
     HICON hi = NULL; bm.GetHICON(&hi); return hi;
 }
-static bool blackAuto = false; static POINT blackAutoPt;     // включён сам по бездействию
+static POINT blackAutoPt;     // включён сам по бездействию
 static void BlackCover(HWND h) {                // растянуть на монитор, где сейчас мышь
     POINT pt; GetCursorPos(&pt);
     MONITORINFO mi = { sizeof mi }; GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &mi);
@@ -1489,6 +1550,7 @@ static void BlackCreate(bool showNow) {
     ShowWindow(hBlack, SW_RESTORE); BlackCover(hBlack); SetForegroundWindow(hBlack);
 }
 static void BlackAutoCheck() {
+    if(oled::finish||oled::warning||oled::busy)return;
     int mins = (int)GetCfg(L"AutoBlackMin", 1); if (mins <= 0) return;
     if (hBlack && !IsIconic(hBlack) && IsWindowVisible(hBlack)) return;   // уже чёрный
     LASTINPUTINFO li = { sizeof li }; if (!GetLastInputInfo(&li)) return;
@@ -1500,6 +1562,7 @@ static void BlackAutoCheck() {
     if (IsFullscreenApp() || DisplayRequired()) return;     // фильм, игра, видео — не мешаем
     if (!gamesNow.empty()) return;                           // запущена игра (даже в окне, с геймпадом) — не трогаем
     if (GsiActive()) return;                                 // открыта Dota 2
+    if(oled::automatic && oled::enabled && oled::connected && oled::mediaForeground())return;
     BlackCreate(false);
     if (!hBlack) return;
     GetCursorPos(&blackAutoPt); blackAuto = true;
@@ -1736,7 +1799,7 @@ static void ExportStats(HWND h) {
     if (!PickFile(h, true, path)) return;
     std::string out = "Napominalka stats v1\r\n";
     HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, STATS_KEY, 0, KEY_READ, &k) == ERROR_SUCCESS) {
+    for(auto key:{STATS_KEY,MINUTES_KEY})if (RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_READ, &k) == ERROR_SUCCESS) {
         for (DWORD i = 0;; i++) {
             wchar_t name[64]; DWORD nl = 64, type, v, vs = sizeof v;
             if (RegEnumValueW(k, i, name, &nl, NULL, &type, (BYTE *)&v, &vs) != ERROR_SUCCESS) break;
@@ -1814,7 +1877,12 @@ static bool ImportStats(HWND h) {
             wstring nm = U2W(key.substr(5)); if (!nm.empty() && st > 0) quits.push_back({ nm, (time_t)st, (time_t)(bs > 0 ? bs : 0) });
             continue;
         }
-        long v = atol(line.c_str() + eq + 1); if (v < 0 || v > 100000) continue;
+        long v = atol(line.c_str() + eq + 1);
+        if((key.rfind("M_",0)==0||key.rfind("C_",0)==0)&&(key.substr(2)=="Total"||key.size()==12)){
+            if(v>=0&&v<=6000000)rows.push_back({wstring(key.begin(),key.end()),(DWORD)v});
+            continue;
+        }
+        if (v < 0 || v > 100000) continue;
         if (key == "Total") total = v;
         else if (key == "StepsPerDay") steps = v;
         else if (key.size() == 10 && key[4] == '-' && key[7] == '-') { rows.push_back({ wstring(key.begin(), key.end()), (DWORD)v }); sum += v; }
@@ -2056,6 +2124,7 @@ static HMENU BuildFullMenu() {
             }
             wstring rl = menuRems.empty() ? wstring(L"Мои напоминания") : L"Мои напоминания (" + std::to_wstring(menuRems.size()) + L")";
             AppendMenuW(mn, MF_POPUP, (UINT_PTR)rm, rl.c_str());
+            AppendMenuW(mn,MF_POPUP,(UINT_PTR)oled::menu(),L"Уход за OLED");
             HMENU bm = CreatePopupMenu();
             AppendMenuW(bm, MF_STRING, M_B_SHOW, L"Включить чёрный экран");
             AppendMenuW(bm, MF_STRING | (GetCfg(L"BlackOnStart", 1) ? MF_CHECKED : 0), M_B_START, L"Иконка на панели задач при запуске");
@@ -2105,13 +2174,57 @@ static HMENU BuildFullMenu() {
     return mn;
 }
 static void HandleCmd(HWND h, int c) {
-            if (c == M_NOW) { dueAction = ACT_NONE; pendingKind = -1; ShowPopup(P_REMIND); UpdateTip(); }
+    if(c>=maintenance::Work && c<=maintenance::Rollback){
+        using namespace maintenance;
+        if(c<=Ignore){
+            const wchar_t *names[]={L"WorkMinutes",L"BreakMinutes",L"SnoozeMinutes",L"RepeatMinutes"};
+            const wchar_t *labels[]={L"Работа до перерыва",L"Длительность перерыва",L"Отложить напоминание",L"Повтор без ответа"};
+            const int limits[]={480,60,120,240};
+            int idx=c-Work;
+            if(c==Break && (dueAction==ACT_DONE||pendingKind==P_DONE)){MessageBoxW(h,L"Дождитесь окончания текущего перерыва.",L"Напоминалка",MB_TOPMOST);return;}
+            wstring val,prompt=L"Минуты от 1 до "+std::to_wstring(limits[idx]);
+            if(!AskText(h,labels[idx],prompt.c_str(),val,nullptr,false,3))return;
+            int v=_wtoi(val.c_str());
+            if(val.find_first_not_of(L"0123456789")!=wstring::npos||v<1||v>limits[idx]){MessageBoxW(h,prompt.c_str(),labels[idx],MB_TOPMOST);return;}
+            if(c==Break && dueAction==ACT_DONE)return;
+            SetCfg(names[idx],v);load();
+            if(c==Work&&dueAction==ACT_REMIND&&!away){Schedule(WORK_MIN,ACT_REMIND);}
+            if(cur&&cur->kind==P_REMIND&&!cur->closing){
+                cur->btn[0].text=L"Через "+Min(SNOOZE_MIN);cur->btn[2].text=L"Я уже постоял "+Min(STAND_MIN);
+                cur->text=L"Встань на "+Min(STAND_MIN)+L" — пройдись, потянись, попей воды."; Layout(cur);Render(cur);
+            }
+        }else if(c==Keys){
+            if(shortcuts)disableKeys();
+            else if(!enableKeys())MessageBoxW(h,L"Одна из комбинаций уже занята. Горячие клавиши отключены.",L"Напоминалка",MB_ICONWARNING|MB_TOPMOST);
+            SetCfg(L"GlobalKeys",shortcuts);
+        }else if(c==KeyList)MessageBoxW(h,L"Ctrl + Alt + N   Открыть Напоминалку\nCtrl + Alt + R   Напомнить сейчас\nCtrl + Alt + T   Последний таймер\nCtrl + Alt + B   Чёрный экран",L"Горячие клавиши",MB_TOPMOST);
+        else if(c==maintenance::Folder)ShellExecuteW(NULL,L"open",folder().c_str(),NULL,NULL,SW_SHOWNORMAL);
+        else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
+        else if(c==Rollback){
+            if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
+            if(MessageBoxW(h,L"Установить версию 3.4 и перезапустить программу? Настройки останутся в реестре. Функции 3.5 будут недоступны.",L"Возврат к 3.4",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(updBusy||oled::finish||oled::busy)return;
+            rollback=true;updPopupPending=false;updVersion=L"3.4";updUrl=UPDATE_RAW L"release/Napominalka-3.4.exe";UpdStartDownload();
+            if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
+        }
+        return;
+    }
+    if(c>=oled::Auto&&c<=oled::Last){
+        if(cur&&cur->kind==P_OLED)DismissAnimated();
+        oled::command(c);return;
+    }
+            if (c == M_NOW) {
+                if(dueAction==ACT_DONE||(cur&&cur->kind==P_REMIND))return;
+                dueAction=ACT_NONE;pendingKind=P_REMIND;
+                if(!cur&&!ShouldDefer()){pendingKind=-1;ShowPopup(P_REMIND);}
+                UpdateTip();
+            }
             else if (c == M_AUTO) SetAutoStart(!AutoStartOn());
             else if (c == M_VOICE) SetVoice(!VoiceOn());
             else if (c >= M_VOICE0 && c < M_VOICE0 + VOICE_COUNT) { SetCfg(L"VoiceIdx", c - M_VOICE0); Speak(0); }
             else if (c >= M_VOL0 && c < M_VOL0 + 4) { SetCfg(L"Volume", VOLUMES[c - M_VOL0]); Speak(0); }
             else if (c == M_TEST) Speak(0);
-            else if (c == M_STATS) ShowPopup(P_STATS);
+            else if (c == M_STATS && !cur) ShowPopup(P_STATS);
             else if (c == M_TIMER_LAST) StartTimer((int)GetCfg(L"TimerMin", 4));
             else if (c == M_TIMER_STOP) { timerEnd = 0; timerPending = false; UpdateTip(); }
             else if (c >= M_TIMER0 && c < M_TIMER0 + TIMER_N) { SetCfg(L"TimerMin", TIMER_MINS[c - M_TIMER0]); StartTimer(TIMER_MINS[c - M_TIMER0]); }
@@ -2184,7 +2297,7 @@ static void HandleCmd(HWND h, int c) {
                 }
                 NightUpdate(true);
             }
-            else if (c == M_GAMES) ShowPopup(P_GAMES);
+            else if (c == M_GAMES && !cur) ShowPopup(P_GAMES);
             else if (c == M_G_ADD) {
                 wchar_t path[MAX_PATH] = L"";
                 OPENFILENAMEW o = {}; o.lStructSize = sizeof o; o.hwndOwner = h;
@@ -2221,7 +2334,8 @@ static void HandleCmd(HWND h, int c) {
             else if (c == M_AWAY) SetCfg(L"CountAway", !CountAway());
             else if (c == M_ALREADY) {   // встал сам, без напоминания: засчитать и начать час заново
                 StatAddStandUp(); sittingSince = time(NULL); pendingKind = -1;
-                Schedule(WORK_MIN, ACT_REMIND); ShowPopup(P_DONE);
+                Schedule(WORK_MIN, ACT_REMIND);
+                if(cur&&cur->kind!=P_REMIND)pendingKind=P_DONE;else ShowPopup(P_DONE);
             }
             else if (c >= M_ST_MINUS && c <= M_ST_RESET) {
                 if (c == M_ST_MINUS) StatAdjustToday(-1);
@@ -2262,8 +2376,8 @@ static const wchar_t *HUB_MENU_PATH[][2] = {
     { L"Ночной режим (тёплый экран)", L"Насколько тёплый" }, { L"Чёрный экран (OLED)", L"Включать сам" },
     { L"Голос", NULL }, { L"Громкость голоса", NULL }, { L"Где показывать окно", NULL }, { L"Сколько шагов в день я хожу", NULL },
     { L"Dota 2: напоминать между матчами", NULL }, { L"Отказы от вредного", L"Добавить" }, { L"Таймер на другое время", NULL },
-    { L"Изменить статистику", NULL } };
-enum { HM_NSTART, HM_NEND, HM_NK, HM_BLACK, HM_VOICE, HM_VOL, HM_POS, HM_STEPS, HM_DOTA, HM_QADD, HM_TIMER, HM_STATS };
+    { L"Изменить статистику", NULL }, { L"Уход за OLED", L"Интервал" } };
+enum { HM_NSTART, HM_NEND, HM_NK, HM_BLACK, HM_VOICE, HM_VOL, HM_POS, HM_STEPS, HM_DOTA, HM_QADD, HM_TIMER, HM_STATS, HM_OLED };
 
 static HMENU FindSub(HMENU m, const wchar_t *label) {
     if (!m || !label) return m;
@@ -2417,7 +2531,7 @@ static float HubHome(const HubCtx &c, float x, float y, float w) {
     y += S(76);
     float gap = S(14), cw = (w - 2 * gap) / 3, ch = S(100);
     int today = (int)StatGet(DayKey(now));
-    HStat(c, RectF(x, y, cw, ch), L"Сегодня вставал", Times(today), Min(today * STAND_MIN) + L" на ногах", H_G1);
+    HStat(c, RectF(x, y, cw, ch), L"Сегодня вставал", Times(today), Min(stood(DayKey(time(NULL)))) + L" на ногах", H_G1);
     wstring nv, ns;
     if (AwayNow()) { nv = L"Пауза"; ns = L"вас нет за компьютером"; }
     else if (pendingKind >= 0) { nv = L"После игры"; ns = L"покажу, когда свернёте игру"; }
@@ -2448,7 +2562,7 @@ static float HubStats(const HubCtx &c, float x, float y, float w) {
     HTitle(c, x, y, w, L"Статистика", L"Каждое «Да, встал» и каждый раз, когда вы отходили от компьютера");
     y += S(76);
     float gap = S(14), cw = (w - 3 * gap) / 4, ch = S(100);
-    HStat(c, RectF(x, y, cw, ch), L"Сегодня", Times(today), Min(today * STAND_MIN), H_G1);
+    HStat(c, RectF(x, y, cw, ch), L"Сегодня", Times(today), Min(stood(DayKey(time(NULL)))), H_G1);
     HStat(c, RectF(x + (cw + gap), y, cw, ch), L"7 дней", Times(StatDays(7)), L"", H_TEXT);
     HStat(c, RectF(x + 2 * (cw + gap), y, cw, ch), L"30 дней", Times(StatDays(30)), L"", H_TEXT);
     HStat(c, RectF(x + 3 * (cw + gap), y, cw, ch), L"Всего", Times(total), L"лучший день: " + Times(StatBestDay()), H_TEXT);
@@ -2460,7 +2574,7 @@ static float HubStats(const HubCtx &c, float x, float y, float w) {
     y += S(226);
     HCard(c, RectF(x, y, w, S(150)));
     HLabel(c, RectF(x + S(18), y + S(14), w, S(22)), L"Польза за всё время", S(14), H_TEXT, true);
-    wstring l1 = L"На ногах:  " + Dur(total * STAND_MIN) + L"   ·   ≈ " + Num((int)(total * STAND_MIN * 1.5 + 0.5)) + L" ккал сверх сидения";
+    wstring l1 = L"На ногах:  " + Dur(stood(L"Total")) + L"   ·   ≈ " + Num((int)(stood(L"Total") * 1.5 + 0.5)) + L" ккал сверх сидения";
     wstring l2 = L"Глаза отдыхали:  " + Times(total) + L"  (≈ " + Dur0(total * 20 / 60) + L" взгляда вдаль)";
     wstring l3 = L"Шаги:  " + Num(steps) + L" в день  ≈  " + Km(steps) + L" км и ≈ " + std::to_wstring((int)(steps * 0.04 + 0.5)) + L" ккал";
     wstring l4 = L"Серия:  " + Days(StatStreak()) + L" подряд";
@@ -2587,12 +2701,18 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
         HButton(c, x + w - S(18) - bw, y + S(13), btn, act, cmd, false, S(36), bw); y += S(62) + S(8);
     };
     HSection(c, x, y, w, L"Напоминания"); y += S(30);
+    Btn(L"До следующего перерыва",L"Новый отсчёт с момента изменения",Min(WORK_MIN),maintenance::Work);
+    Btn(L"Длительность перерыва",L"Также используется для учёта отсутствия",Min(STAND_MIN),maintenance::Break);
+    Btn(L"Отложить напоминание",L"По кнопке в уведомлении",Min(SNOOZE_MIN),maintenance::Snooze);
+    Btn(L"Повтор без ответа",L"Если не ответили на напоминание",Min(IGNORE_MIN),maintenance::Ignore);
+    Toggle(L"Горячие клавиши",L"Ctrl + Alt и N, R, T или B",maintenance::shortcuts,maintenance::Keys);
+    Btn(L"Действия клавиш",L"",L"Посмотреть",maintenance::KeyList);
     Toggle(L"Запускать вместе с Windows", L"", AutoStartOn(), M_AUTO);
     Toggle(L"Озвучивать напоминание голосом", L"", VoiceOn(), M_VOICE);
     Drop(L"Голос", L"", VOICE_NAMES[std::min(6, (int)GetCfg(L"VoiceIdx", 0))], HM_VOICE);
     Drop(L"Громкость голоса", L"", std::to_wstring(GetCfg(L"Volume", 50)) + L"%", HM_VOL);
     { int pm = (int)GetCfg(L"Position", POS_BR); Drop(L"Где показывать окно", L"Окно можно и просто перетащить мышкой", pm >= 0 && pm < 5 ? POS_NAMES[pm] : L"Своё место", HM_POS); }
-    Toggle(L"Засчитывать, когда отошёл от компьютера", L"5 минут без мыши и клавиатуры", CountAway(), M_AWAY);
+    Toggle(L"Засчитывать, когда отошёл от компьютера", Min(STAND_MIN)+L" без мыши и клавиатуры", CountAway(), M_AWAY);
     Toggle(L"Повторяющиеся напоминания", L"Например, тренировка через день — добавлять в разделе «Напоминания»", RepeatOn(), M_REP_TOGGLE);
     {
         bool dotaOn = !RegStr(HKEY_CURRENT_USER, CFG_KEY, L"DotaCfgFile").empty();
@@ -2607,6 +2727,15 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
       Drop(L"Насколько тёплый", L"", nv, HM_NK); }
     Btn(L"Посмотреть, как будет", L"Экран станет тёплым на 10 секунд", L"Показать", M_N_PREVIEW);
     if (nightLimited) Btn(L"Windows ограничивает силу", L"Нужны права администратора и перезагрузка", L"Разрешить…", M_N_UNLOCK);
+    y += S(10); HSection(c, x, y, w, L"Уход за OLED · ASUS XG27AQDPG"); y += S(30);
+    Toggle(L"Напоминать каждые "+std::to_wstring(oled::interval)+L" ч",oled::status(),oled::enabled,oled::Toggle);
+    if(!oled::finish)Drop(L"Интервал очистки",L"По времени работы экрана",std::to_wstring(oled::interval)+L" ч",HM_OLED);
+    Toggle(L"Автоочистка при отсутствии", L"2 мин без ввода + 20 с на отмену",oled::automatic,oled::Auto);
+    Toggle(L"Перенести окна на время очистки", L"Возвращать только окна с ASUS",oled::moving,oled::Transfer);
+    Btn(L"Проверить перенос",L"На 10 секунд без очистки",L"Проверить",oled::Preview);
+    if(oled::finish)Btn(L"Перенос окон",L"Если экран уже включён",L"Вернуть окна",oled::Restore);
+    else if(oled::requested)Btn(L"Результат очистки",L"Проверьте счётчик ASUS",L"Подтвердить…",oled::Done);
+    else Btn(L"Очистка пикселей",L"Экран погаснет примерно на 6 минут",L"Очистить…",oled::Start);
     y += S(10); HSection(c, x, y, w, L"Чёрный экран (OLED)"); y += S(30);
     Toggle(L"Иконка на панели задач при запуске", L"", GetCfg(L"BlackOnStart", 1) != 0, M_B_START);
     { int bi = (int)GetCfg(L"AutoBlackMin", 1); Drop(L"Включать сам", L"Если не трогать мышь и клавиатуру", bi ? L"Через " + std::to_wstring(bi) + L" мин" : wstring(L"Не включать"), HM_BLACK); }
@@ -2616,6 +2745,9 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
+    Btn(L"История изменений",L"Версии 3.3–3.5",L"Открыть",maintenance::Changes);
+    Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.4…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;
@@ -2749,9 +2881,68 @@ static void HubShow() {
     SetTimer(hHub, 1, 1000, NULL);
 }
 
+// The queue stores delivery order. The owning subsystem can still cancel or
+// reschedule an entry while it is waiting. Only the front item can play sound.
+struct Notice { Kind kind; wstring id; int minutes=0; };
+static std::deque<Notice> notices;
+static void dispatch(bool ready){
+    auto pending=[](Kind k,const wstring &id=L""){
+        return std::any_of(notices.begin(),notices.end(),[&](const Notice &n){return n.kind==k&&n.id==id;});
+    };
+    if(timerPending){notices.push_back({P_TIMER,L"",pendingMinutes?pendingMinutes:timerFiredMin});pendingMinutes=0;timerPending=false;}
+    for(auto &id:remQueue)if(!pending(P_CUSTOM,id))notices.push_back({P_CUSTOM,id});
+    if(pendingKind>=0&&!pending((Kind)pendingKind))notices.push_back({(Kind)pendingKind,L""});
+    if(!ready||oled::busy||oled::finish||oled::announcing||oled::warning)return;
+    if(notices.empty()&&!maintenance::news&&!updPopupPending)return;
+    if(cur&&(cur->dragging||(cur->kind!=P_STATS&&cur->kind!=P_POSDEMO&&cur->kind!=P_GAMES&&cur->kind!=P_QUITS)))return;
+    while(!notices.empty()){
+        Notice n=notices.front();notices.pop_front();
+        if(n.kind==P_TIMER){
+            timerFiredMin=n.minutes;
+            ShowPopup(P_TIMER);
+            if(VoiceOn())Speak(2);else Chime();
+        }else if(n.kind==P_CUSTOM){
+            auto pos=std::find(remQueue.begin(),remQueue.end(),n.id);
+            if(pos==remQueue.end())continue;
+            remQueue.erase(pos);
+            Reminder r;
+            if(!RemGet(n.id,r)||r.at>time(NULL)||(r.every&&!RepeatOn()))continue;
+            showCustomId=n.id;ShowPopup(P_CUSTOM);Chime();
+        }else{
+            if(pendingKind!=n.kind)continue;
+            pendingKind=-1;ShowPopup(n.kind);UpdateTip();
+            Log(n.kind==P_REMIND?L"Показано окно «Пора встать»":L"Показано окно «Можно садиться»");
+        }
+        return;
+    }
+    if(!away&&!cur&&!oled::blackVisible()){
+        if(maintenance::news){maintenance::news=false;ShowPopup(P_NEWS);}
+        else if(updPopupPending&&!updBusy&&!updVersion.empty()){updPopupPending=false;ShowPopup(P_UPDATE);}
+    }
+}
 static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     if (msgTaskbarCreated && m == msgTaskbarCreated) { AddTray(); return 0; }
     switch (m) {
+    case WM_HOTKEY:
+        if(!maintenance::shortcuts||oled::busy||oled::warning)return 0;
+        if(wp==400)HubShow();
+        if(wp==401&&!cur&&!ShouldDefer()&&dueAction!=ACT_DONE)HandleCmd(h,M_NOW);
+        if(wp==402&&!timerEnd&&!timerPending)HandleCmd(h,M_TIMER_LAST);
+        if(wp==403&&!ShouldDefer())BlackCreate(true);
+        return 0;
+    case oled::Prepare: return oled::prepare(wp,lp);
+    case oled::Result: oled::result((oled::Outcome)wp,(oled::Job)lp);HubRefresh();return 0;
+    case WM_DISPLAYCHANGE: oled::refresh();return 0;
+    case WM_POWERBROADCAST:
+        if(wp==PBT_POWERSETTINGCHANGE&&lp){
+            auto *data=(POWERBROADCAST_SETTING*)lp;
+            if(IsEqualGUID(data->PowerSetting,oled::displayState)&&data->DataLength==sizeof(DWORD)){
+                oled::lit=data->Data[0]!=0;oled::previous=0;
+            }
+        }else if(wp==PBT_APMSUSPEND){oled::save();oled::previous=0;}
+        else if(wp==PBT_APMRESUMEAUTOMATIC){oled::previous=0;oled::refresh();oled::quietUntil=GetTickCount64()+120000;}
+        return TRUE;
+    case WM_ENDSESSION: if(wp)oled::save();return 0;
     case WM_SHOWBLACK: BlackCreate(true); return 0;
     case WM_ALREADY:                                 // кто-то запустил программу ещё раз
         if (!ShouldDefer()) {                        // в игре — молчим
@@ -2778,41 +2969,38 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0; }
     case WM_UPDDOWNLOADED:
         updBusy = false;
-        if (wp) UpdInstall();
+        if(oled::busy||oled::finish||oled::warning){
+            DeleteFileW((ExePath()+L".new").c_str());Log(L"Обновление отложено до окончания очистки");
+        }else if (wp) UpdInstall();
         else { Log(L"Обновление не скачалось"); MessageBoxW(h, L"Не получилось скачать обновление. Попробуйте позже.", L"Напоминалка", MB_ICONWARNING | MB_TOPMOST); }
+        if(maintenance::rollback){maintenance::rollback=false;updVersion.clear();updUrl.clear();}
         return 0;
     case WM_GSI:
         if (WSAGETSELECTEVENT(lp) == FD_ACCEPT) GsiAccept(h);
         return 0;
     case WM_TIMER:
-        if (wp == T_GAMES) { GamePoll(); return 0; }
+        if (wp == T_GAMES) {
+            GamePoll();
+            static wstring savedDay;
+            if(!testMode&&gamesNow.empty()&&DayKey(time(NULL))!=savedDay&&!ShouldDefer()){
+                savedDay=DayKey(time(NULL));maintenance::backup();
+            }
+            return 0;
+        }
         if (wp == T_UPDCHECK) { SetTimer(h, T_UPDCHECK, 6 * 3600 * 1000, NULL); if (!testMode) UpdCheck(false); return 0; }
-        if (wp == T_DELOLD) { KillTimer(h, T_DELOLD); DeleteFileW((ExePath() + L".old").c_str()); return 0; }
+        if (wp == T_DELOLD) { KillTimer(h, T_DELOLD); if(!testMode)DeleteFileW((ExePath() + L".old").c_str()); return 0; }
         if (wp == T_NIGHT) { NightUpdate(nightAppliedK < 6500); return 0; }
         if (wp == T_NIGHT_PREVIEW) { KillTimer(h, T_NIGHT_PREVIEW); previewUntil = 0; NightUpdate(true); return 0; }
         CheckAway();
         if (timerEnd) {
-            if (time(NULL) >= timerEnd) {            // звук сразу, окно — как только можно показать
+            if (time(NULL) >= timerEnd) {
                 Log(L"Сработал таймер");
-                timerEnd = 0; timerFiredMin = timerMin; timerPending = true;
-                if (VoiceOn()) Speak(2); else Chime();
+                timerEnd = 0; pendingMinutes=timerMin; timerPending=true;
             }
             UpdateTip();
         }
         RemCheck();
-        if (updPopupPending && !ShouldDefer() && !away && (!cur || cur->kind == P_STATS || cur->kind == P_POSDEMO)) { updPopupPending = false; ShowPopup(P_UPDATE); }
         BlackAutoCheck();
-        if (!timerPending && !remQueue.empty() && !ShouldDefer() && !(cur && (cur->kind == P_QUIT || cur->kind == P_TIMER || cur->kind == P_CUSTOM || cur->kind == P_REMIND || cur->kind == P_DONE || cur->dragging))) {
-            wstring id = remQueue.front(); remQueue.erase(remQueue.begin());
-            Reminder r;
-            if (RemGet(id, r) && r.at <= time(NULL) && (!r.every || RepeatOn())) {
-                showCustomId = id; ShowPopup(P_CUSTOM);
-            }
-        }
-        if (timerPending && !ShouldDefer() && !(cur && (cur->kind == P_QUIT || cur->kind == P_CUSTOM || cur->dragging))) {
-            timerPending = false;
-            ShowPopup(P_TIMER);
-        }
         if (dueAction != ACT_NONE && time(NULL) >= dueAt) {
             int a = dueAction; dueAction = ACT_NONE;
             if (a == ACT_REMIND) { if (!away) pendingKind = P_REMIND; Log(away ? L"Время напоминания, но вас нет за компьютером — пауза" : L"Время напоминания «Пора встать»"); }
@@ -2822,17 +3010,13 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         {
             const bool blocked = ShouldDefer();
             const bool ready = StandPopupReady(blocked, GetTickCount64());
+            dispatch(ready);
+            oled::tick(ready,away);
             static bool deferLogged = false;
             if (pendingKind < 0) deferLogged = false;
             else if (!deferLogged && blocked) {
                 deferLogged = true;
                 Log(GsiActive() && gsiInMatch ? wstring(L"Отложено: идёт матч Dota 2") : L"Отложено: открыто на весь экран — " + ForegroundExe());
-            }
-            // своё напоминание, которое висит дольше 2 минут, уступает место «Пора встать»
-            if (pendingKind >= 0 && ready && !(cur && (cur->kind == P_QUIT || cur->kind == P_TIMER || (cur->kind == P_CUSTOM && GetTickCount() - cur->shownAt <= 120000) || cur->dragging))) {
-                int k = pendingKind; pendingKind = -1;
-                ShowPopup((Kind)k); UpdateTip();
-                Log(k == P_REMIND ? L"Показано окно «Пора встать»" : L"Показано окно «Можно садиться»");
             }
         }
         // Страховка: если по какой-то причине напоминание нигде не запланировано — запланировать снова
@@ -2858,6 +3042,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             if (timerEnd) { wstring tl = L"Остановить таймер (" + TimerLeft() + L")"; AppendMenuW(mn, MF_STRING, M_TIMER_STOP, tl.c_str()); }
             else { wstring tq = L"Таймер на " + Min((int)GetCfg(L"TimerMin", 4)); AppendMenuW(mn, MF_STRING, M_TIMER_LAST, tq.c_str()); }
             AppendMenuW(mn, MF_STRING, M_B_SHOW, L"Чёрный экран");
+            AppendMenuW(mn,MF_POPUP,(UINT_PTR)oled::menu(),L"Уход за OLED");
             AppendMenuW(mn, MF_SEPARATOR, 0, NULL);
             HMENU full = BuildFullMenu();
             AppendMenuW(mn, MF_POPUP, (UINT_PTR)full, L"Все настройки");
@@ -2871,6 +3056,8 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_DESTROY:
+        if(maintenance::shortcuts)maintenance::disableKeys();
+        oled::save();oled::restore();if(oled::power)UnregisterPowerSettingNotification(oled::power);
         ApplyKelvin(6500);              // вернуть обычные цвета
         Shell_NotifyIconW(NIM_DELETE, &nid); PostQuitMessage(0); return 0;
     }
@@ -2920,6 +3107,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
 #ifdef TEST_MODE
     WORK_MIN = STAND_MIN = SNOOZE_MIN = 1; IGNORE_MIN = 2; IGNORE_MS = 20000; testMode = true; (void)cmd;
 #else
+    maintenance::load();
     if (cmd && wcsstr(cmd, L"test")) { WORK_MIN = STAND_MIN = SNOOZE_MIN = 1; IGNORE_MIN = 2; IGNORE_MS = 20000; }
 #endif
     SetProcessDPIAware();
@@ -2943,12 +3131,13 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         Log(L"Запуск, версия " APP_VERSION L". Первое напоминание через " + std::to_wstring(WORK_MIN) + L" мин");
         SetTimer(hMain, T_DELOLD, 4000, NULL);                       // убрать старый exe после обновления
         if (!testMode) SetTimer(hMain, T_UPDCHECK, 90 * 1000, NULL);   // первая проверка через полторы минуты, дальше раз в 6 часов
-        if (cmd && wcsstr(cmd, L"--updated")) {
-            nid.uFlags = NIF_INFO; wcscpy(nid.szInfoTitle, L"Напоминалка обновлена");
-            wcscpy(nid.szInfo, L"Установлена версия " APP_VERSION L". Всё работает как раньше.");
-            nid.dwInfoFlags = NIIF_INFO; Shell_NotifyIconW(NIM_MODIFY, &nid);
+        if(!testMode){
+            if(GetCfg(L"GlobalKeys",0)&&!maintenance::enableKeys()){SetCfg(L"GlobalKeys",0);Log(L"Комбинация клавиш уже занята");}
+            maintenance::news=cmd&&wcsstr(cmd,L"--updated");
+            maintenance::retain();
         }
         Schedule(WORK_MIN, ACT_REMIND);
+        oled::init();
         GsiStart(hMain);
         GamePoll(); SetTimer(hMain, T_GAMES, 30000, NULL);
         NightUpdate(true); SetTimer(hMain, T_NIGHT, 30000, NULL);
