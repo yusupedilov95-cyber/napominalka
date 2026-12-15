@@ -229,7 +229,7 @@ static bool mediaForeground(){
         if(exe==app)return true;
     return exe==L"?";
 }
-static bool occupied(){return !gamesNow.empty()||GsiActive()||IsFullscreenApp();}
+static bool occupied(){return gameSession()||IsFullscreenApp();}
 static bool protectedDisplay(){
     ULONG state=0;
     return CallNtPowerInformation(SystemExecutionState,nullptr,0,&state,sizeof state)!=0

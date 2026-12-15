@@ -50,7 +50,7 @@ enum { M_NOW = 200, M_AUTO, M_VOICE, M_EXIT, M_TEST, M_STATS, M_ST_MINUS, M_ST_P
        M_Q_SHOW = 800, M_Q_CUSTOM, M_Q_PRESET0 = 810, M_Q_RELAPSE0 = 900, M_Q_PLUS0 = 930, M_Q_MINUS0 = 960, M_Q_DEL0 = 990, M_GAMES = 1100, M_GAMES_RESET, M_G_ADD, M_G_REN0 = 1200, M_G_DEL0 = 1250,
        M_N_SCHED = 1300, M_N_ON, M_N_OFF, M_N_AUTO, M_N_PREVIEW, M_N_UNLOCK, M_N_START0 = 1320, M_N_END0 = 1340, M_N_K0 = 1360,
        M_R_1H = 1400, M_R_1D, M_R_1M, M_R_PICK, M_R_DEL0 = 1420,
-       M_B_SHOW = 1500, M_B_START, M_B_MOVE, M_B_IDLE0 = 1510, M_LOG = 1600, M_UPD_CHECK, M_UPD_NOW, M_HUB,
+       M_B_SHOW = 1500, M_B_START, M_B_MOVE, M_PERF, M_DIM, M_SIDE, M_DESKTOP, M_B_IDLE0 = 1510, M_LOG = 1600, M_UPD_CHECK, M_UPD_NOW, M_HUB,
        M_REP_TOGGLE = 1700, M_R_REP1, M_R_REP2, M_R_REP7, M_R_SHIFT0 = 1720 };
 static const int B_IDLE[] = { 0, 1, 2, 3, 5, 10, 15 };
 static const int N_STARTS[] = { 20 * 60, 21 * 60, 21 * 60 + 30, 22 * 60, 22 * 60 + 30, 23 * 60, 23 * 60 + 30, 0 };
@@ -93,7 +93,7 @@ static Popup *cur = nullptr;
 static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // напоминание ждёт, пока закроют полноэкранное приложение
-#define APP_VERSION L"3.6"
+#define APP_VERSION L"3.7"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -531,6 +531,12 @@ static std::map<DWORD, PidInfo> pidCache;
 static std::map<wstring, wstring> knownGames; static std::set<wstring> ignoredExe; static bool gamesLoaded = false;
 static time_t gameLastPoll = 0;
 static std::vector<wstring> gamesNow;
+static bool performance=true, namedGame=false;
+static bool gameSession(){return namedGame||!gamesNow.empty()||GsiActive();}
+static bool gamePause(){return performance&&gameSession();}
+static bool gameName(const wchar_t *exe){
+    return !_wcsicmp(exe,L"TslGame.exe")||!_wcsicmp(exe,L"dota2.exe");
+}
 static wstring fsCandidate;                 // кто был на весь экран в прошлую проверку
 static wstring Lower(wstring s) { if (!s.empty()) _wcslwr(&s[0]); return s; }
 static void LoadGameLists() {
@@ -672,8 +678,15 @@ static void GamePoll() {
     HANDLE sn = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (sn == INVALID_HANDLE_VALUE) return;
     std::map<DWORD, PidInfo> next; std::set<wstring> running;
+    // Resolve paths only for candidate games. No extra process snapshot.
+    std::set<wstring> candidates;
+    for(const auto &kv:knownGames)candidates.insert(kv.first.substr(kv.first.find_last_of(L"\\/")+1));
+    bool detected=false;
     PROCESSENTRY32W pe = { sizeof pe };
-    if (Process32FirstW(sn, &pe)) do {
+    if(!Process32FirstW(sn,&pe)){CloseHandle(sn);return;}
+    do {
+        if(gameName(pe.szExeFile))detected=true;
+        if(candidates.empty()||!candidates.count(Lower(pe.szExeFile)))continue;
         DWORD pid = pe.th32ProcessID; if (pid <= 4) continue;
         PidInfo inf; auto it = pidCache.find(pid);
         if (it != pidCache.end() && it->second.exe == pe.szExeFile) inf = it->second;
@@ -687,6 +700,7 @@ static void GamePoll() {
         next[pid] = inf;
     } while (Process32NextW(sn, &pe));
     CloseHandle(sn);
+    namedGame=detected;
     pidCache.swap(next);
     long dt = gameLastPoll ? (long)(now - gameLastPoll) : 0; gameLastPoll = now;
     if (dt < 0 || dt > 90) dt = 0;              // компьютер спал — эти минуты не считаем
@@ -1004,10 +1018,11 @@ static std::vector<Reminder> RemList() {
     return v;
 }
 static bool RemGet(const wstring &id, Reminder &r) { for (auto &x : RemList()) if (x.id == id) { r = x; return true; } return false; }
+static time_t nextReminderScan=0;
 static void RemSave(const wstring &id, time_t at, const wstring &text, int every = 0, time_t base = 0) {
     wstring v = std::to_wstring((long long)at) + L"\t";
     if (every > 0) v += L"R\t" + std::to_wstring(every) + L"\t" + std::to_wstring((long long)(base ? base : at)) + L"\t";
-    SetRegSz(REM_KEY, id, v + text);
+    nextReminderScan=0;SetRegSz(REM_KEY, id, v + text);
 }
 static std::vector<Reminder> RemVisible() {    // что показывать в списках: повторяющиеся — только если функция включена
     std::vector<Reminder> v; for (auto &r : RemList()) if (!r.every || RepeatOn()) v.push_back(r);
@@ -1049,8 +1064,11 @@ static wstring WhenStr(time_t t) {             // «сегодня в 21:30», �
 }
 static void RemCheck() {                       // раз в секунду: что сработало
     time_t now = time(NULL);
+    if(nextReminderScan>now&&nextReminderScan-now<=60)return;
+    nextReminderScan=now+60;
     for (auto &r : RemList()) {
-        if (r.at > now || remFired.count(r.id)) continue;
+        if(r.at>now){nextReminderScan=std::min(nextReminderScan,r.at);continue;}
+        if(remFired.count(r.id))continue;
         if (r.every && !RepeatOn()) continue;          // повторяющиеся выключены — молчим, но не удаляем
         remFired.insert(r.id); remQueue.push_back(r.id);
         Log(L"Сработало своё напоминание: " + r.text);
@@ -1101,13 +1119,13 @@ static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); r
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
     bool ok=false;
-    if(maintenance::rollback&&maintenance::version35(maintenance::previous()))
+    if(maintenance::rollback&&maintenance::version36(maintenance::previous()))
         ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
     else {
         DeleteUrlCacheEntryW(updUrl.c_str());
         ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
     }
-    if(maintenance::rollback&&ok&&!maintenance::version35(dst)){DeleteFileW(dst.c_str());ok=false;}
+    if(maintenance::rollback&&ok&&!maintenance::version36(dst)){DeleteFileW(dst.c_str());ok=false;}
     if (ok) {                                       // проверка: это exe и он не обрезан
         HANDLE f = CreateFileW(dst.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         char mz[2] = {}; DWORD n = 0; LARGE_INTEGER sz = {};
@@ -1162,7 +1180,9 @@ static void ShowPopup(Kind kind);
 static bool blackAuto = false;
 #include "oled.h"
 static wstring showCustomId;
+namespace protection {static void reset();}
 static void ShowPopup(Kind kind) {
+    protection::reset();
     if (cur && cur->kind == P_REMIND && kind != P_REMIND && kind != P_DONE && kind != P_QUIT)
         RepeatLater();  // таймер или статистика вытеснили напоминание
     if (cur && cur->kind == P_CUSTOM && !cur->closing) remQueue.insert(remQueue.begin(), cur->customId);   // вернётся позже
@@ -1251,7 +1271,7 @@ static void ShowPopup(Kind kind) {
         break; }
     case P_NEWS:
         p->title=L"Что нового в версии " APP_VERSION;
-        p->text=L"При открытии чёрного экрана окна с основного монитора переходят на второй. Сверните чёрный экран, чтобы вернуть их обратно.";
+        p->text=L"В играх приостанавливаем фоновую работу. В настройках можно включить поэтапное затемнение и защиту основного экрана.";
         p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
         p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
     case P_OLED:
@@ -1502,7 +1522,7 @@ static void BlackOpen(HWND h){
     // A taskbar restore can send several WM_SIZE messages. Capture once,
     // after Windows has actually made the window visible.
     if(h!=hBlack||blackManual||blackAuto||IsIconic(h)||!IsWindowVisible(h))return;
-    blackManual=true;
+    protection::reset();blackManual=true;
     if(!GetCfg(L"BlackMove",1)||oled::busy||oled::finish||oled::warning||oled::blackTransfer)return;
     oled::Pair pair;
     pair.asus=BlackPrimary();
@@ -1587,6 +1607,7 @@ static void BlackCreate(bool showNow) {
     ShowWindow(hBlack, SW_RESTORE); BlackCover(hBlack); SetForegroundWindow(hBlack); PostMessageW(hBlack,WM_BLACK_OPEN,0,0);
 }
 static void BlackAutoCheck() {
+    if(gameSession())return;
     if(oled::finish||oled::warning||oled::busy)return;
     int mins = (int)GetCfg(L"AutoBlackMin", 1); if (mins <= 0) return;
     if (hBlack && !IsIconic(hBlack) && IsWindowVisible(hBlack)) return;   // уже чёрный
@@ -1666,6 +1687,7 @@ static double NightScheduleLevel() {    // 0 — день, 1 — ночь, ме�
     double inL = pos / F, outL = (len - pos) / F;
     return std::max(0.0, std::min(1.0, std::min(inL, outL)));
 }
+#include "protection.h"
 static bool NightScheduled() { return GetCfg(L"NightOn", 1) && NightScheduleLevel() > 0; }
 static void NightUpdate(bool force = false) {
     int target = (int)GetCfg(L"NightK", 3400);
@@ -1694,7 +1716,7 @@ static void CheckAway() {
     DWORD limit = awaySecOverride ? awaySecOverride : (DWORD)STAND_MIN * 60;
     if (!away) {
         // мышь и клавиатуру не трогали всё время «перерыва», и это не кино/игра на весь экран
-        if (idle >= limit && !IsFullscreenApp() && !(GsiActive() && gsiInMatch) && !DisplayRequired()) {   // смотрит видео — не «отошёл»
+        if (idle >= limit && !gamePause() && !IsFullscreenApp() && !(GsiActive() && gsiInMatch) && !DisplayRequired()) {   // смотрит видео — не «отошёл»
             away = true; awayLastInput = time(NULL) - idle;
             Log(L"Отошёл от компьютера (мышь и клавиатура не трогались " + std::to_wstring(idle / 60) + L" мин) — напоминания на паузе");
             if (cur && cur->kind == P_REMIND) { HWND w = cur->hwnd; cur = nullptr; DestroyWindow(w); }
@@ -2165,13 +2187,16 @@ static HMENU BuildFullMenu() {
             HMENU bm = CreatePopupMenu();
             AppendMenuW(bm, MF_STRING, M_B_SHOW, L"Включить чёрный экран");
             AppendMenuW(bm, MF_STRING | (GetCfg(L"BlackOnStart", 1) ? MF_CHECKED : 0), M_B_START, L"Иконка на панели задач при запуске");
+            for(int id=M_PERF;id<=M_DESKTOP;++id)
+                AppendMenuW(bm,MF_STRING|(protection::on(id)?MF_CHECKED:0),id,protection::labels[id-M_PERF]);
+            AppendMenuW(bm,MF_SEPARATOR,0,NULL);
             AppendMenuW(bm,MF_STRING|(GetCfg(L"BlackMove",1)?MF_CHECKED:0),M_B_MOVE,L"Переносить окна при ручном включении");
             HMENU im2 = CreatePopupMenu(); int curIdle = (int)GetCfg(L"AutoBlackMin", 1);
             for (int i = 0; i < 7; i++) {
                 wstring t = B_IDLE[i] == 0 ? wstring(L"Не включать сам") : L"Через " + std::to_wstring(B_IDLE[i]) + L" мин без мыши и клавиатуры";
                 AppendMenuW(im2, MF_STRING | (curIdle == B_IDLE[i] ? MF_CHECKED : 0), M_B_IDLE0 + i, t.c_str());
             }
-            AppendMenuW(bm, MF_POPUP, (UINT_PTR)im2, L"Включать сам");
+            AppendMenuW(bm, MF_POPUP | (protection::dim?MF_GRAYED:0), (UINT_PTR)im2, L"Включать сам");
             AppendMenuW(mn, MF_POPUP, (UINT_PTR)bm, L"Чёрный экран (OLED)");
             HMENU sm = CreatePopupMenu();
             AppendMenuW(sm, MF_STRING, M_ST_MINUS, L"Убрать 1 за сегодня");
@@ -2212,6 +2237,7 @@ static HMENU BuildFullMenu() {
     return mn;
 }
 static void HandleCmd(HWND h, int c) {
+    if(c>=M_PERF&&c<=M_DESKTOP){protection::toggle(c);return;}
     if(c>=maintenance::Work && c<=maintenance::Rollback){
         using namespace maintenance;
         if(c<=Ignore){
@@ -2240,9 +2266,9 @@ static void HandleCmd(HWND h, int c) {
         else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
         else if(c==Rollback){
             if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
-            if(MessageBoxW(h,L"Установить версию 3.5 и перезапустить программу? Настройки останутся в реестре. Перенос при ручном включении чёрного экрана будет недоступен.",L"Возврат к 3.5",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(MessageBoxW(h,L"Установить версию 3.6 и перезапустить программу? Настройки останутся в реестре. Игровой режим и новое затемнение будут недоступны.",L"Возврат к 3.6",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
             if(updBusy||oled::finish||oled::busy)return;
-            rollback=true;updPopupPending=false;updVersion=L"3.5";updUrl=UPDATE_RAW L"release/Napominalka-3.5.exe";UpdStartDownload();
+            rollback=true;updPopupPending=false;updVersion=L"3.6";updUrl=UPDATE_RAW L"release/Napominalka-3.6.exe";UpdStartDownload();
             if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
         }
         return;
@@ -2302,11 +2328,11 @@ static void HandleCmd(HWND h, int c) {
                 if (on) BlackCreate(false); else if (hBlack) DestroyWindow(hBlack);
             }
             else if (c == M_REP_TOGGLE) {
-                bool on = !RepeatOn(); SetCfg(L"RepeatOn", on);
+                bool on = !RepeatOn(); nextReminderScan=0; SetCfg(L"RepeatOn", on);
                 if (!on) for (const auto &r : RemList()) if (r.every) RemCancelPending(r.id);
                 Log(on ? L"Повторяющиеся напоминания включены" : L"Повторяющиеся напоминания выключены");
             }
-            else if (c == M_R_REP1 || c == M_R_REP2 || c == M_R_REP7) { if (!RepeatOn()) SetCfg(L"RepeatOn", 1); AskRepeat(h, c == M_R_REP1 ? 1 : c == M_R_REP2 ? 2 : 7); }
+            else if (c == M_R_REP1 || c == M_R_REP2 || c == M_R_REP7) { if (!RepeatOn()) {nextReminderScan=0; SetCfg(L"RepeatOn", 1);} AskRepeat(h, c == M_R_REP1 ? 1 : c == M_R_REP2 ? 2 : 7); }
             else if (c >= M_R_SHIFT0 && c < M_R_SHIFT0 + 40) { size_t i = c - M_R_SHIFT0; if (i < menuRems.size() && menuRems[i].every) RemShift(menuRems[i], 1); }
             else if (c >= M_R_1H && c < M_R_DEL0 + 40) {
                 time_t now = time(NULL);
@@ -2782,18 +2808,20 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     else if(oled::requested)Btn(L"Результат очистки",L"Проверьте счётчик ASUS",L"Подтвердить…",oled::Done);
     else Btn(L"Очистка пикселей",L"Экран погаснет примерно на 6 минут",L"Очистить…",oled::Start);
     y += S(10); HSection(c, x, y, w, L"Чёрный экран (OLED)"); y += S(30);
+    for(int id=M_PERF;id<=M_DESKTOP;++id)
+        Toggle(protection::labels[id-M_PERF],protection::tips[id-M_PERF],protection::on(id),id);
     Toggle(L"Переносить окна на второй монитор",L"При ручном включении. Возврат при сворачивании",GetCfg(L"BlackMove",1)!=0,M_B_MOVE);
     Toggle(L"Иконка на панели задач при запуске", L"", GetCfg(L"BlackOnStart", 1) != 0, M_B_START);
-    { int bi = (int)GetCfg(L"AutoBlackMin", 1); Drop(L"Включать сам", L"Если не трогать мышь и клавиатуру", bi ? L"Через " + std::to_wstring(bi) + L" мин" : wstring(L"Не включать"), HM_BLACK); }
+    if(!protection::dim) { int bi = (int)GetCfg(L"AutoBlackMin", 1); Drop(L"Включать сам", L"Если не трогать мышь и клавиатуру", bi ? L"Через " + std::to_wstring(bi) + L" мин" : wstring(L"Не включать"), HM_BLACK); }
     y += S(10); HSection(c, x, y, w, L"Прочее"); y += S(30);
     Drop(L"Сколько шагов в день я хожу", L"Для подсчёта пользы", Num((int)GetCfg(L"StepsPerDay", 6500)), HM_STEPS);
     Btn(L"Перенос на другой компьютер", L"Статистика, отказы, игры, напоминания", L"Сохранить в файл…", M_EXPORT);
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
-    Btn(L"История изменений",L"Версии 3.3–3.6",L"Открыть",maintenance::Changes);
+    Btn(L"История изменений",L"Версии 3.3–3.7",L"Открыть",maintenance::Changes);
     Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
-    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.5…",maintenance::Rollback);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.6…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;
@@ -2881,7 +2909,7 @@ static LRESULT CALLBACK HubProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_GETMINMAXINFO: {
         RECT r = { 0, 0, (LONG)S(900), (LONG)S(560) }; AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
         MINMAXINFO *mm = (MINMAXINFO *)lp; mm->ptMinTrackSize.x = r.right - r.left; mm->ptMinTrackSize.y = r.bottom - r.top; return 0; }
-    case WM_TIMER: HubRefresh(); return 0;                               // часы, таймер, «через N мин»
+    case WM_TIMER: if(!IsIconic(h)&&(!gamePause()||GetForegroundWindow()==h))HubRefresh(); return 0;                               // часы, таймер, «через N мин»
     case WM_MOUSEMOVE: {
         const Hit *ht = HubHitAt((short)LOWORD(lp), (short)HIWORD(lp));
         int a = ht ? ht->act : 0, g2 = ht ? ht->arg : 0;
@@ -2961,7 +2989,7 @@ static void dispatch(bool ready){
         }
         return;
     }
-    if(!away&&!cur&&!oled::blackVisible()){
+    if(!gamePause()&&!away&&!cur&&!oled::blackVisible()){
         if(maintenance::news){maintenance::news=false;ShowPopup(P_NEWS);}
         else if(updPopupPending&&!updBusy&&!updVersion.empty()){updPopupPending=false;ShowPopup(P_UPDATE);}
     }
@@ -2978,14 +3006,14 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case oled::Prepare: return oled::prepare(wp,lp);
     case oled::Result: oled::result((oled::Outcome)wp,(oled::Job)lp);HubRefresh();return 0;
-    case WM_DISPLAYCHANGE: oled::refresh();return 0;
+    case WM_DISPLAYCHANGE: protection::reset();oled::refresh();return 0;
     case WM_POWERBROADCAST:
         if(wp==PBT_POWERSETTINGCHANGE&&lp){
             auto *data=(POWERBROADCAST_SETTING*)lp;
             if(IsEqualGUID(data->PowerSetting,oled::displayState)&&data->DataLength==sizeof(DWORD)){
                 oled::lit=data->Data[0]!=0;oled::previous=0;
             }
-        }else if(wp==PBT_APMSUSPEND){oled::save();oled::previous=0;}
+        }else if(wp==PBT_APMSUSPEND){protection::reset();oled::save();oled::previous=0;}
         else if(wp==PBT_APMRESUMEAUTOMATIC){oled::previous=0;oled::refresh();oled::quietUntil=GetTickCount64()+120000;}
         return TRUE;
     case WM_ENDSESSION: if(wp)oled::save();return 0;
@@ -3028,15 +3056,30 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (wp == T_GAMES) {
             GamePoll();
             static wstring savedDay;
-            if(!testMode&&gamesNow.empty()&&DayKey(time(NULL))!=savedDay&&!ShouldDefer()){
+            if(!testMode&&!gameSession()&&DayKey(time(NULL))!=savedDay&&!ShouldDefer()){
                 savedDay=DayKey(time(NULL));maintenance::backup();
             }
             return 0;
         }
-        if (wp == T_UPDCHECK) { SetTimer(h, T_UPDCHECK, 6 * 3600 * 1000, NULL); if (!testMode) UpdCheck(false); return 0; }
+        if (wp == T_UPDCHECK) {
+            if(gamePause()||IsFullscreenApp()){SetTimer(h,T_UPDCHECK,60000,NULL);return 0;}
+            SetTimer(h,T_UPDCHECK,6*3600*1000,NULL);
+            if(!testMode)UpdCheck(false);
+            return 0;
+        }
         if (wp == T_DELOLD) { KillTimer(h, T_DELOLD); if(!testMode)DeleteFileW((ExePath() + L".old").c_str()); return 0; }
-        if (wp == T_NIGHT) { NightUpdate(nightAppliedK < 6500); return 0; }
+        if (wp == T_NIGHT) { if(!gamePause())NightUpdate(nightAppliedK < 6500); return 0; }
         if (wp == T_NIGHT_PREVIEW) { KillTimer(h, T_NIGHT_PREVIEW); previewUntil = 0; NightUpdate(true); return 0; }
+        // Catch a newly focused PUBG/Dota before the next statistics poll.
+        // Alt+Tab keeps the session latched until a process snapshot confirms exit.
+        if(!gameSession()){
+            static HWND lastFocus=nullptr;
+            HWND focus=GetForegroundWindow();
+            if(focus!=lastFocus){
+                lastFocus=focus;
+                if(focus&&gameName(ForegroundExe().c_str()))namedGame=true;
+            }
+        }
         CheckAway();
         if (timerEnd) {
             if (time(NULL) >= timerEnd) {
@@ -3046,7 +3089,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             UpdateTip();
         }
         RemCheck();
-        BlackAutoCheck();
+        protection::tick();
         if (dueAction != ACT_NONE && time(NULL) >= dueAt) {
             int a = dueAction; dueAction = ACT_NONE;
             if (a == ACT_REMIND) { if (!away) pendingKind = P_REMIND; Log(away ? L"Время напоминания, но вас нет за компьютером — пауза" : L"Время напоминания «Пора встать»"); }
@@ -3057,7 +3100,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             const bool blocked = ShouldDefer();
             const bool ready = StandPopupReady(blocked, GetTickCount64());
             dispatch(ready);
-            oled::tick(ready,away);
+            oled::tick(ready&&!gamePause(),away);
             static bool deferLogged = false;
             if (pendingKind < 0) deferLogged = false;
             else if (!deferLogged && blocked) {
@@ -3103,7 +3146,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DESTROY:
         if(maintenance::shortcuts)maintenance::disableKeys();
-        BlackEnd();oled::save();oled::restore();if(oled::power)UnregisterPowerSettingNotification(oled::power);
+        protection::reset();BlackEnd();oled::save();oled::restore();if(oled::power)UnregisterPowerSettingNotification(oled::power);
         ApplyKelvin(6500);              // вернуть обычные цвета
         Shell_NotifyIconW(NIM_DELETE, &nid); PostQuitMessage(0); return 0;
     }
@@ -3183,10 +3226,12 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
             maintenance::retain();
         }
         Schedule(WORK_MIN, ACT_REMIND);
+        protection::load();
         oled::init();
         GsiStart(hMain);
         GamePoll(); SetTimer(hMain, T_GAMES, 30000, NULL);
-        NightUpdate(true); SetTimer(hMain, T_NIGHT, 30000, NULL);
+        if(!gamePause())NightUpdate(true);
+        SetTimer(hMain, T_NIGHT, 30000, NULL);
         if (cmd && wcsstr(cmd, L"--black")) BlackCreate(true);
         else if (GetCfg(L"BlackOnStart", 1)) BlackCreate(false);
         SetTimer(hMain, T_MAIN, 1000, NULL);
