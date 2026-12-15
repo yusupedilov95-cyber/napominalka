@@ -93,7 +93,7 @@ static Popup *cur = nullptr;
 static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // напоминание ждёт, пока закроют полноэкранное приложение
-#define APP_VERSION L"3.9"
+#define APP_VERSION L"3.10"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -1119,13 +1119,13 @@ static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); r
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
     bool ok=false;
-    if(maintenance::rollback&&maintenance::version38(maintenance::previous()))
+    if(maintenance::rollback&&maintenance::version39(maintenance::previous()))
         ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
     else {
         DeleteUrlCacheEntryW(updUrl.c_str());
         ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
     }
-    if(maintenance::rollback&&ok&&!maintenance::version38(dst)){DeleteFileW(dst.c_str());ok=false;}
+    if(maintenance::rollback&&ok&&!maintenance::version39(dst)){DeleteFileW(dst.c_str());ok=false;}
     if (ok) {                                       // проверка: это exe и он не обрезан
         HANDLE f = CreateFileW(dst.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         char mz[2] = {}; DWORD n = 0; LARGE_INTEGER sz = {};
@@ -1271,7 +1271,7 @@ static void ShowPopup(Kind kind) {
         break; }
     case P_NEWS:
         p->title=L"Что нового в версии " APP_VERSION;
-        p->text=L"Удерживайте Ctrl и нажмите на луну для обоих экранов. Если Windows не открывает ярлык, выберите «Чёрный экран на всех мониторах» возле часов.";
+        p->text=L"Удержание Shift или Ctrl при клике по луне больше не сворачивает чёрный экран. Для возврата щёлкните по любому экрану или нажмите Esc.";
         p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
         p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
     case P_OLED:
@@ -1497,6 +1497,19 @@ static HICON MakeBlackIcon(int sz) {
 static POINT blackAutoPt;     // включён сам по бездействию
 static constexpr UINT WM_BLACK_OPEN=WM_APP+42;
 static bool blackManual=false, blackBoth=false, blackDirect=false;
+// The shell can give us focus while a launch modifier is still held.
+// Only a fresh key press or a new click should dismiss a manual cover.
+static bool BlackLaunchKey(WPARAM key,LPARAM flags){
+    if(flags&(1L<<30))return true; // previous state, including autorepeat
+    switch(key){
+    case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
+    case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+    case VK_MENU: case VK_LMENU: case VK_RMENU:
+    case VK_LWIN: case VK_RWIN: case 0xff:
+        return true;
+    default:return false;
+    }
+}
 static bool BlackDualKey(){
     return ((GetAsyncKeyState(VK_CONTROL)|GetAsyncKeyState(VK_SHIFT))&0x8000)!=0;
 }
@@ -1582,10 +1595,11 @@ static LRESULT CALLBACK BlackProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             if (abs(pt.x - blackAutoPt.x) > 8 || abs(pt.y - blackAutoPt.y) > 8) ShowWindow(h, SW_MINIMIZE);
         }
         return 0;
-    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_KEYDOWN:
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
         ShowWindow(h, SW_MINIMIZE); return 0;
-    case WM_SYSKEYDOWN:
-        if (wp == VK_F4) break;                  // Alt+F4 — закрыть как обычно
+    case WM_KEYDOWN: case WM_SYSKEYDOWN:
+        if(m==WM_SYSKEYDOWN&&wp==VK_F4)break;
+        if(!blackAuto&&BlackLaunchKey(wp,lp))return 0;
         ShowWindow(h, SW_MINIMIZE); return 0;
     case WM_CLOSE: DestroyWindow(h); return 0;
     case WM_DESTROY: if (hBlack == h) { BlackEnd();blackAuto=false;hBlack=NULL; } return 0;
@@ -2311,9 +2325,9 @@ static void HandleCmd(HWND h, int c) {
         else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
         else if(c==Rollback){
             if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
-            if(MessageBoxW(h,L"Установить версию 3.8 и перезапустить программу? Настройки останутся в реестре. Запасной способ через Ctrl станет недоступен.",L"Возврат к 3.8",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(MessageBoxW(h,L"Установить версию 3.9 и перезапустить программу? Настройки останутся в реестре. При удержании Shift чёрный экран снова может свернуться.",L"Возврат к 3.9",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
             if(updBusy||oled::finish||oled::busy)return;
-            rollback=true;updPopupPending=false;updVersion=L"3.8";updUrl=UPDATE_RAW L"release/Napominalka-3.8.exe";UpdStartDownload();
+            rollback=true;updPopupPending=false;updVersion=L"3.9";updUrl=UPDATE_RAW L"release/Napominalka-3.9.exe";UpdStartDownload();
             if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
         }
         return;
@@ -2865,9 +2879,9 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
-    Btn(L"История изменений",L"Версии 3.3–3.9",L"Открыть",maintenance::Changes);
+    Btn(L"История изменений",L"Версии 3.3–3.10",L"Открыть",maintenance::Changes);
     Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
-    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.8…",maintenance::Rollback);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.9…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;
