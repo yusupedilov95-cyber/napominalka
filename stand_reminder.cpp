@@ -50,7 +50,7 @@ enum { M_NOW = 200, M_AUTO, M_VOICE, M_EXIT, M_TEST, M_STATS, M_ST_MINUS, M_ST_P
        M_Q_SHOW = 800, M_Q_CUSTOM, M_Q_PRESET0 = 810, M_Q_RELAPSE0 = 900, M_Q_PLUS0 = 930, M_Q_MINUS0 = 960, M_Q_DEL0 = 990, M_GAMES = 1100, M_GAMES_RESET, M_G_ADD, M_G_REN0 = 1200, M_G_DEL0 = 1250,
        M_N_SCHED = 1300, M_N_ON, M_N_OFF, M_N_AUTO, M_N_PREVIEW, M_N_UNLOCK, M_N_START0 = 1320, M_N_END0 = 1340, M_N_K0 = 1360,
        M_R_1H = 1400, M_R_1D, M_R_1M, M_R_PICK, M_R_DEL0 = 1420,
-       M_B_SHOW = 1500, M_B_START, M_B_IDLE0 = 1510, M_LOG = 1600, M_UPD_CHECK, M_UPD_NOW, M_HUB,
+       M_B_SHOW = 1500, M_B_START, M_B_MOVE, M_B_IDLE0 = 1510, M_LOG = 1600, M_UPD_CHECK, M_UPD_NOW, M_HUB,
        M_REP_TOGGLE = 1700, M_R_REP1, M_R_REP2, M_R_REP7, M_R_SHIFT0 = 1720 };
 static const int B_IDLE[] = { 0, 1, 2, 3, 5, 10, 15 };
 static const int N_STARTS[] = { 20 * 60, 21 * 60, 21 * 60 + 30, 22 * 60, 22 * 60 + 30, 23 * 60, 23 * 60 + 30, 0 };
@@ -93,7 +93,7 @@ static Popup *cur = nullptr;
 static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // напоминание ждёт, пока закроют полноэкранное приложение
-#define APP_VERSION L"3.5"
+#define APP_VERSION L"3.6"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -1101,13 +1101,13 @@ static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); r
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
     bool ok=false;
-    if(maintenance::rollback&&maintenance::version34(maintenance::previous()))
+    if(maintenance::rollback&&maintenance::version35(maintenance::previous()))
         ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
     else {
         DeleteUrlCacheEntryW(updUrl.c_str());
         ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
     }
-    if(maintenance::rollback&&ok&&!maintenance::version34(dst)){DeleteFileW(dst.c_str());ok=false;}
+    if(maintenance::rollback&&ok&&!maintenance::version35(dst)){DeleteFileW(dst.c_str());ok=false;}
     if (ok) {                                       // проверка: это exe и он не обрезан
         HANDLE f = CreateFileW(dst.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         char mz[2] = {}; DWORD n = 0; LARGE_INTEGER sz = {};
@@ -1251,7 +1251,7 @@ static void ShowPopup(Kind kind) {
         break; }
     case P_NEWS:
         p->title=L"Что нового в версии " APP_VERSION;
-        p->text=L"Уход за OLED и перенос окон, свои интервалы работы и отдыха, горячие клавиши и очередь уведомлений. Добавлены резервные копии и откат версии.";
+        p->text=L"При открытии чёрного экрана окна с основного монитора переходят на второй. Сверните чёрный экран, чтобы вернуть их обратно.";
         p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
         p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
     case P_OLED:
@@ -1475,20 +1475,57 @@ static HICON MakeBlackIcon(int sz) {
     HICON hi = NULL; bm.GetHICON(&hi); return hi;
 }
 static POINT blackAutoPt;     // включён сам по бездействию
-static void BlackCover(HWND h) {                // растянуть на монитор, где сейчас мышь
-    POINT pt; GetCursorPos(&pt);
-    MONITORINFO mi = { sizeof mi }; GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &mi);
-    RECT r = mi.rcMonitor, cur; GetWindowRect(h, &cur);
-    if (!EqualRect(&r, &cur)) SetWindowPos(h, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+static constexpr UINT WM_BLACK_OPEN=WM_APP+42;
+static bool blackManual=false;
+static HMONITOR BlackPrimary(){return MonitorFromPoint(POINT{0,0},MONITOR_DEFAULTTOPRIMARY);}
+static BOOL CALLBACK BlackMonitor(HMONITOR monitor,HDC,LPRECT,LPARAM data){
+    auto &p=*(oled::Pair*)data;
+    ++p.count;
+    if(monitor!=p.asus)p.other=monitor;
+    return TRUE;
+}
+static void BlackEnd(){
+    blackManual=false;
+    if(!oled::blackTransfer)return;
+    if(!oled::restoreWindows(BlackPrimary()))return;
+    oled::blackTransfer=false;
+}
+static void BlackCover(HWND h) {
+    POINT pt={};
+    if(blackAuto||!GetCfg(L"BlackMove",1))GetCursorPos(&pt);
+    MONITORINFO mi={sizeof(mi)};
+    if(!GetMonitorInfoW(MonitorFromPoint(pt,MONITOR_DEFAULTTOPRIMARY),&mi))return;
+    RECT r=mi.rcMonitor,cur;GetWindowRect(h,&cur);
+    if(!EqualRect(&r,&cur))SetWindowPos(h,HWND_TOP,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE);
+}
+static void BlackOpen(HWND h){
+    // A taskbar restore can send several WM_SIZE messages. Capture once,
+    // after Windows has actually made the window visible.
+    if(h!=hBlack||blackManual||blackAuto||IsIconic(h)||!IsWindowVisible(h))return;
+    blackManual=true;
+    if(!GetCfg(L"BlackMove",1)||oled::busy||oled::finish||oled::warning||oled::blackTransfer)return;
+    oled::Pair pair;
+    pair.asus=BlackPrimary();
+    if(!EnumDisplayMonitors(NULL,NULL,BlackMonitor,(LPARAM)&pair)||pair.count!=2||!pair.other)return;
+    oled::blackTransfer=oled::shift(pair);
+    if(oled::blackTransfer)SetWindowPos(h,HWND_TOP,0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE);
 }
 static LRESULT CALLBACK BlackProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
     case WM_ERASEBKGND: { RECT r; GetClientRect(h, &r); FillRect((HDC)wp, &r, (HBRUSH)GetStockObject(BLACK_BRUSH)); return 1; }
     case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); FillRect(dc, &ps.rcPaint, (HBRUSH)GetStockObject(BLACK_BRUSH)); EndPaint(h, &ps); return 0; }
     case WM_SETCURSOR: if (LOWORD(lp) == HTCLIENT) { SetCursor(NULL); return TRUE; } break;   // курсор не светится
+    case WM_BLACK_OPEN: BlackOpen(h); return 0;
+    case WM_SHOWWINDOW:
+        if(!wp && lp==0)BlackEnd();
+        else if(wp && !blackAuto)PostMessageW(h,WM_BLACK_OPEN,0,0);
+        break;
     case WM_SIZE:
-        if (wp != SIZE_MINIMIZED) BlackCover(h);
-        else if (blackAuto) { blackAuto = false; SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+        if(wp!=SIZE_MINIMIZED){
+            BlackCover(h);
+            if(!blackAuto&&!blackManual)PostMessageW(h,WM_BLACK_OPEN,0,0);
+        }else BlackEnd();
+        if(wp==SIZE_MINIMIZED && blackAuto) { blackAuto = false; SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
         return 0;
     case WM_MOUSEMOVE:
         if (blackAuto) {                         // включился сам — уходит, как только тронули мышь
@@ -1502,7 +1539,7 @@ static LRESULT CALLBACK BlackProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (wp == VK_F4) break;                  // Alt+F4 — закрыть как обычно
         ShowWindow(h, SW_MINIMIZE); return 0;
     case WM_CLOSE: DestroyWindow(h); return 0;
-    case WM_DESTROY: if (hBlack == h) hBlack = NULL; return 0;
+    case WM_DESTROY: if (hBlack == h) { BlackEnd();blackAuto=false;hBlack=NULL; } return 0;
     }
     return DefWindowProcW(h, m, wp, lp);
 }
@@ -1547,7 +1584,7 @@ static void BlackCreate(bool showNow) {
         SendMessageW(hBlack, WM_SETICON, ICON_SMALL, (LPARAM)blackIconSmall);
         if (!showNow) { ShowWindow(hBlack, SW_SHOWMINNOACTIVE); return; }
     }
-    ShowWindow(hBlack, SW_RESTORE); BlackCover(hBlack); SetForegroundWindow(hBlack);
+    ShowWindow(hBlack, SW_RESTORE); BlackCover(hBlack); SetForegroundWindow(hBlack); PostMessageW(hBlack,WM_BLACK_OPEN,0,0);
 }
 static void BlackAutoCheck() {
     if(oled::finish||oled::warning||oled::busy)return;
@@ -2128,6 +2165,7 @@ static HMENU BuildFullMenu() {
             HMENU bm = CreatePopupMenu();
             AppendMenuW(bm, MF_STRING, M_B_SHOW, L"Включить чёрный экран");
             AppendMenuW(bm, MF_STRING | (GetCfg(L"BlackOnStart", 1) ? MF_CHECKED : 0), M_B_START, L"Иконка на панели задач при запуске");
+            AppendMenuW(bm,MF_STRING|(GetCfg(L"BlackMove",1)?MF_CHECKED:0),M_B_MOVE,L"Переносить окна при ручном включении");
             HMENU im2 = CreatePopupMenu(); int curIdle = (int)GetCfg(L"AutoBlackMin", 1);
             for (int i = 0; i < 7; i++) {
                 wstring t = B_IDLE[i] == 0 ? wstring(L"Не включать сам") : L"Через " + std::to_wstring(B_IDLE[i]) + L" мин без мыши и клавиатуры";
@@ -2202,9 +2240,9 @@ static void HandleCmd(HWND h, int c) {
         else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
         else if(c==Rollback){
             if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
-            if(MessageBoxW(h,L"Установить версию 3.4 и перезапустить программу? Настройки останутся в реестре. Функции 3.5 будут недоступны.",L"Возврат к 3.4",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(MessageBoxW(h,L"Установить версию 3.5 и перезапустить программу? Настройки останутся в реестре. Перенос при ручном включении чёрного экрана будет недоступен.",L"Возврат к 3.5",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
             if(updBusy||oled::finish||oled::busy)return;
-            rollback=true;updPopupPending=false;updVersion=L"3.4";updUrl=UPDATE_RAW L"release/Napominalka-3.4.exe";UpdStartDownload();
+            rollback=true;updPopupPending=false;updVersion=L"3.5";updUrl=UPDATE_RAW L"release/Napominalka-3.5.exe";UpdStartDownload();
             if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
         }
         return;
@@ -2251,6 +2289,13 @@ static void HandleCmd(HWND h, int c) {
                 if (changed && canShow) ShowPopup(P_QUITS);
             }
             else if (c == M_B_SHOW) BlackCreate(true);
+            else if (c == M_B_MOVE) {
+                bool on=!GetCfg(L"BlackMove",1);SetCfg(L"BlackMove",on);
+                if(hBlack && IsWindowVisible(hBlack) && !IsIconic(hBlack) && !blackAuto){
+                    BlackEnd();
+                    if(on){BlackCover(hBlack);PostMessageW(hBlack,WM_BLACK_OPEN,0,0);}
+                }
+            }
             else if (c >= M_B_IDLE0 && c < M_B_IDLE0 + 7) SetCfg(L"AutoBlackMin", B_IDLE[c - M_B_IDLE0]);
             else if (c == M_B_START) {
                 bool on = !GetCfg(L"BlackOnStart", 1); SetCfg(L"BlackOnStart", on);
@@ -2737,6 +2782,7 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     else if(oled::requested)Btn(L"Результат очистки",L"Проверьте счётчик ASUS",L"Подтвердить…",oled::Done);
     else Btn(L"Очистка пикселей",L"Экран погаснет примерно на 6 минут",L"Очистить…",oled::Start);
     y += S(10); HSection(c, x, y, w, L"Чёрный экран (OLED)"); y += S(30);
+    Toggle(L"Переносить окна на второй монитор",L"При ручном включении. Возврат при сворачивании",GetCfg(L"BlackMove",1)!=0,M_B_MOVE);
     Toggle(L"Иконка на панели задач при запуске", L"", GetCfg(L"BlackOnStart", 1) != 0, M_B_START);
     { int bi = (int)GetCfg(L"AutoBlackMin", 1); Drop(L"Включать сам", L"Если не трогать мышь и клавиатуру", bi ? L"Через " + std::to_wstring(bi) + L" мин" : wstring(L"Не включать"), HM_BLACK); }
     y += S(10); HSection(c, x, y, w, L"Прочее"); y += S(30);
@@ -2745,9 +2791,9 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
-    Btn(L"История изменений",L"Версии 3.3–3.5",L"Открыть",maintenance::Changes);
+    Btn(L"История изменений",L"Версии 3.3–3.6",L"Открыть",maintenance::Changes);
     Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
-    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.4…",maintenance::Rollback);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.5…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;
@@ -3057,7 +3103,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DESTROY:
         if(maintenance::shortcuts)maintenance::disableKeys();
-        oled::save();oled::restore();if(oled::power)UnregisterPowerSettingNotification(oled::power);
+        BlackEnd();oled::save();oled::restore();if(oled::power)UnregisterPowerSettingNotification(oled::power);
         ApplyKelvin(6500);              // вернуть обычные цвета
         Shell_NotifyIconW(NIM_DELETE, &nid); PostQuitMessage(0); return 0;
     }

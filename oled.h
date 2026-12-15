@@ -193,19 +193,25 @@ static bool shift(Pair p){
     token=(HANDLE)(ULONG_PTR)(GetTickCount64()|1);
     EnumWindows(collect,0);
     for(const auto &s:moved)place(s,dest,false);
-    Log(L"OLED: для возврата сохранено окон — "+std::to_wstring(moved.size()));
+    Log(L"Перенос: сохранено окон — "+std::to_wstring(moved.size()));
     return true;
 }
-static bool restore(){
+// Manual blackout and pixel cleaning never own the same snapshot at once.
+static bool blackTransfer=false;
+static bool restoreWindows(HMONITOR destination){
     if(!moved.empty()){
-        Pair p=screens();if(!p.asus)return false;
-        RECT to=workspace(p.asus);if(IsRectEmpty(&to))return false;
+        if(!destination)return false;
+        RECT to=workspace(destination);if(IsRectEmpty(&to))return false;
         for(const auto &s:moved)if(alive(s)){
-            if(!place(s,to,true))Log(L"OLED: Windows отклонила возврат окна");
+            if(!place(s,to,true))Log(L"Windows отклонила возврат окна");
             RemovePropW(s.w,marker);
         }
         moved.clear();
     }
+    return true;
+}
+static bool restore(){
+    if(blackTransfer || (!moved.empty()&&!restoreWindows(screens().asus)))return false;
     finish=0;preview=false;nextProbe=0;return true;
 }
 
@@ -306,13 +312,13 @@ static void launch(Job job,DWORD input=0){
     else {delete w;busy=false;quietUntil=GetTickCount64()+60000;Log(L"OLED: не удалось запустить проверку");}
 }
 static bool eligible(){
-    return enabled&&connected&&lit&&!requested&&!finish&&elapsed>=interval*3600&&snooze<=time(NULL);
+    return !blackTransfer&&enabled&&connected&&lit&&!requested&&!finish&&elapsed>=interval*3600&&snooze<=time(NULL);
 }
 static bool autoAllowed(){
     return eligible()&&automatic&&power&&stillIdle(inputStamp)&&!protectedDisplay()&&!occupied()&&!mediaForeground();
 }
 static bool prepare(WPARAM wp,LPARAM lp){
-    if(!busy||testMode||!lit||occupied()||!connected)return false;
+    if(blackTransfer||!busy||testMode||!lit||occupied()||!connected)return false;
     if(checkingReturn)return lp!=-1;
     if(requested||finish||(autoJob&&!autoAllowed()))return false;
     if(lp!=-1)return true;
@@ -353,6 +359,9 @@ static void result(Outcome r,Job job){
 }
 static void command(int c){
     if(testMode||busy||announcing)return;
+    if(blackTransfer && (c==Preview||c==Start)){
+        note(L"Сначала сверните чёрный экран, чтобы вернуть окна.");return;
+    }
     announcing=true;
     if(c==Restore && finish){
         if(!restore())note(L"ASUS пока недоступен. Повторите после включения экрана.");
@@ -402,7 +411,7 @@ static void tick(bool ready,bool away){
         static DWORD ms=0;ms+=(DWORD)delta;
         if(ms>=1000){DWORD before=elapsed;elapsed+=ms/1000;ms%=1000;if(elapsed/60!=before/60)save();}
     }
-    if(busy||announcing)return;
+    if(busy||announcing||blackTransfer)return;
     if(finish){
         if(now<finish||now<nextProbe)return;
         if(preview){if(!restore())nextProbe=now+10000;}

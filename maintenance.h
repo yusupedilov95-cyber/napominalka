@@ -5,6 +5,7 @@ enum { Work=2000, Break, Snooze, Ignore, Keys, KeyList, Folder, Changes, Rollbac
 static bool shortcuts=false,rollback=false,news=false;
 static const UINT keys[]={'N','R','T','B'};
 static const wchar_t *history=
+    L"3.6\nЧёрный экран при ручном включении переносит окна на второй монитор и возвращает их при сворачивании. Автоматическое затемнение окна не перемещает.\n\n"
     L"3.5\n"
     L"• Очистка OLED для ASUS XG27AQDPG, перенос окон и проверка на 10 секунд. Автоочистка включается отдельно.\n"
     L"• Интервалы работы и отдыха, горячие клавиши, очередь уведомлений.\n"
@@ -49,11 +50,11 @@ static void backup(){
     HANDLE t=CreateThread(NULL,0,backupProc,NULL,0,NULL);
     if(t)CloseHandle(t);else InterlockedExchange(&exporting,0);
 }
-static bool version34(const wstring &path){
-    const BYTE expected[]={0x17,0xbb,0x15,0x66,0x5f,0xfa,0x82,0xd5,0x50,0xa4,0x45,0x38,0x66,0x6b,0x72,0x0a,0xf3,0x19,0xe2,0x61,0x6c,0xda,0xbe,0xde,0x52,0xd8,0xc4,0xfd,0xe4,0x52,0x83,0x91};
+static bool version35(const wstring &path){
+    const BYTE expected[]={0x3d,0xf4,0xdf,0x45,0xb1,0x62,0x5a,0xdb,0xee,0x1e,0xa3,0x30,0x0c,0x98,0x52,0xfa,0x9c,0x93,0x9e,0x45,0x7f,0x26,0xcd,0xce,0x5d,0x6c,0xbe,0x9a,0x7d,0x77,0xd7,0x2b};
     HANDLE f=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
     if(f==INVALID_HANDLE_VALUE)return false;
-    DWORD n=0;std::vector<BYTE> bytes(3482624);
+    DWORD n=0;std::vector<BYTE> bytes(3542528);
     bool ok=GetFileSize(f,NULL)==bytes.size()&&ReadFile(f,bytes.data(),(DWORD)bytes.size(),&n,NULL)&&n==bytes.size();
     CloseHandle(f);if(!ok)return false;
     BCRYPT_ALG_HANDLE alg=nullptr;BCRYPT_HASH_HANDLE hash=nullptr;BYTE digest[32]={};
@@ -63,10 +64,10 @@ static bool version34(const wstring &path){
     if(hash)BCryptDestroyHash(hash);
     BCryptCloseAlgorithmProvider(alg,0);return ok;
 }
-static wstring previous(){wstring dir=folder();return dir.empty()?wstring():dir+L"\\Napominalka-3.4.exe";}
+static wstring previous(){wstring dir=folder();return dir.empty()?wstring():dir+L"\\Napominalka-3.5.exe";}
 static void retain(){
     auto old=ExePath()+L".old",dest=previous();
-    if(!dest.empty()&&version34(old))CopyFileW(old.c_str(),dest.c_str(),FALSE);
+    if(!dest.empty()&&version35(old))CopyFileW(old.c_str(),dest.c_str(),FALSE);
 }
 static void disableKeys(){
     for(int i=0;i<4;i++)UnregisterHotKey(hMain,400+i);
