@@ -50,7 +50,7 @@ enum { M_NOW = 200, M_AUTO, M_VOICE, M_EXIT, M_TEST, M_STATS, M_ST_MINUS, M_ST_P
        M_Q_SHOW = 800, M_Q_CUSTOM, M_Q_PRESET0 = 810, M_Q_RELAPSE0 = 900, M_Q_PLUS0 = 930, M_Q_MINUS0 = 960, M_Q_DEL0 = 990, M_GAMES = 1100, M_GAMES_RESET, M_G_ADD, M_G_REN0 = 1200, M_G_DEL0 = 1250,
        M_N_SCHED = 1300, M_N_ON, M_N_OFF, M_N_AUTO, M_N_PREVIEW, M_N_UNLOCK, M_N_START0 = 1320, M_N_END0 = 1340, M_N_K0 = 1360,
        M_R_1H = 1400, M_R_1D, M_R_1M, M_R_PICK, M_R_DEL0 = 1420,
-       M_B_SHOW = 1500, M_B_START, M_B_MOVE, M_PERF, M_DIM, M_SIDE, M_DESKTOP, M_B_IDLE0 = 1510, M_LOG = 1600, M_UPD_CHECK, M_UPD_NOW, M_HUB,
+       M_B_SHOW = 1500, M_B_START, M_B_MOVE, M_PERF, M_DIM, M_SIDE, M_DESKTOP, M_B_ALL, M_B_IDLE0 = 1510, M_LOG = 1600, M_UPD_CHECK, M_UPD_NOW, M_HUB,
        M_REP_TOGGLE = 1700, M_R_REP1, M_R_REP2, M_R_REP7, M_R_SHIFT0 = 1720 };
 static const int B_IDLE[] = { 0, 1, 2, 3, 5, 10, 15 };
 static const int N_STARTS[] = { 20 * 60, 21 * 60, 21 * 60 + 30, 22 * 60, 22 * 60 + 30, 23 * 60, 23 * 60 + 30, 0 };
@@ -93,7 +93,7 @@ static Popup *cur = nullptr;
 static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // напоминание ждёт, пока закроют полноэкранное приложение
-#define APP_VERSION L"3.8"
+#define APP_VERSION L"3.9"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -1119,13 +1119,13 @@ static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); r
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
     bool ok=false;
-    if(maintenance::rollback&&maintenance::version37(maintenance::previous()))
+    if(maintenance::rollback&&maintenance::version38(maintenance::previous()))
         ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
     else {
         DeleteUrlCacheEntryW(updUrl.c_str());
         ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
     }
-    if(maintenance::rollback&&ok&&!maintenance::version37(dst)){DeleteFileW(dst.c_str());ok=false;}
+    if(maintenance::rollback&&ok&&!maintenance::version38(dst)){DeleteFileW(dst.c_str());ok=false;}
     if (ok) {                                       // проверка: это exe и он не обрезан
         HANDLE f = CreateFileW(dst.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         char mz[2] = {}; DWORD n = 0; LARGE_INTEGER sz = {};
@@ -1271,7 +1271,7 @@ static void ShowPopup(Kind kind) {
         break; }
     case P_NEWS:
         p->title=L"Что нового в версии " APP_VERSION;
-        p->text=L"Удерживайте Shift и нажмите на луну на панели задач. Оба экрана станут чёрными без переноса окон. Щёлкните по любому экрану для возврата.";
+        p->text=L"Удерживайте Ctrl и нажмите на луну для обоих экранов. Если Windows не открывает ярлык, выберите «Чёрный экран на всех мониторах» возле часов.";
         p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
         p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
     case P_OLED:
@@ -1496,8 +1496,10 @@ static HICON MakeBlackIcon(int sz) {
 }
 static POINT blackAutoPt;     // включён сам по бездействию
 static constexpr UINT WM_BLACK_OPEN=WM_APP+42;
-static bool blackManual=false, blackBoth=false;
-static bool BlackShift(){return (GetAsyncKeyState(VK_SHIFT)&0x8000)!=0;}
+static bool blackManual=false, blackBoth=false, blackDirect=false;
+static bool BlackDualKey(){
+    return ((GetAsyncKeyState(VK_CONTROL)|GetAsyncKeyState(VK_SHIFT))&0x8000)!=0;
+}
 static RECT BlackDesktop(){
     int x=GetSystemMetrics(SM_XVIRTUALSCREEN),y=GetSystemMetrics(SM_YVIRTUALSCREEN);
     return {x,y,x+GetSystemMetrics(SM_CXVIRTUALSCREEN),y+GetSystemMetrics(SM_CYVIRTUALSCREEN)};
@@ -1560,7 +1562,7 @@ static LRESULT CALLBACK BlackProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if(blackBoth&&!IsIconic(h))BlackCover(h);
         break;
     case WM_SYSCOMMAND:
-        if((wp&0xfff0)==SC_RESTORE&&IsIconic(h)&&!blackAuto&&BlackShift())blackBoth=true;
+        if((wp&0xfff0)==SC_RESTORE&&IsIconic(h)&&!blackAuto&&!blackDirect&&BlackDualKey())blackBoth=true;
         break;
     case WM_SHOWWINDOW:
         if(!wp && lp==0)BlackEnd();
@@ -1568,7 +1570,7 @@ static LRESULT CALLBACK BlackProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         break;
     case WM_SIZE:
         if(wp!=SIZE_MINIMIZED){
-            if(h==hBlack&&!blackManual&&!blackAuto&&BlackShift())blackBoth=true;
+            if(h==hBlack&&!blackManual&&!blackAuto&&!blackDirect&&BlackDualKey())blackBoth=true;
             BlackCover(h);
             if(!blackAuto&&!blackManual)PostMessageW(h,WM_BLACK_OPEN,0,0);
         }else BlackEnd();
@@ -1591,23 +1593,29 @@ static LRESULT CALLBACK BlackProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, m, wp, lp);
 }
 // Своё «приложение» для панели задач: иначе Windows показывает общую иконку программы
-static void SetPropStr(IPropertyStore *ps, const PROPERTYKEY &k, const wstring &v) {
+static HRESULT SetPropStr(IPropertyStore *ps, const PROPERTYKEY &k, const wstring &v) {
     PROPVARIANT pv; PropVariantInit(&pv); pv.vt = VT_LPWSTR;
-    pv.pwszVal = (LPWSTR)CoTaskMemAlloc((v.size() + 1) * sizeof(wchar_t)); if (!pv.pwszVal) return;
+    pv.pwszVal = (LPWSTR)CoTaskMemAlloc((v.size() + 1) * sizeof(wchar_t)); if (!pv.pwszVal) return E_OUTOFMEMORY;
     memcpy(pv.pwszVal, v.c_str(), (v.size() + 1) * sizeof(wchar_t));
-    ps->SetValue(k, pv); PropVariantClear(&pv);
+    HRESULT hr=ps->SetValue(k,pv); PropVariantClear(&pv);return hr;
 }
 static void BlackSetAppId(HWND h) {
     static const GUID AUM = { 0x9F4C2855, 0x9F79, 0x4B39, { 0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3 } };
     PROPERTYKEY kId = { AUM, 5 }, kCmd = { AUM, 2 }, kIcon = { AUM, 3 }, kName = { AUM, 4 };
     IPropertyStore *ps = nullptr;
     if (FAILED(SHGetPropertyStoreForWindow(h, IID_IPropertyStore, (void **)&ps)) || !ps) return;
-    wchar_t exe[1024]; GetModuleFileNameW(NULL, exe, 1024);
-    SetPropStr(ps, kCmd, L"\"" + wstring(exe) + L"\" --black");      // для закрепления на панели задач
-    SetPropStr(ps, kIcon, wstring(exe) + L",-3");
-    SetPropStr(ps, kName, L"Чёрный экран");
-    SetPropStr(ps, kId, L"StandReminder.BlackScreen.v2");
-    ps->Commit(); ps->Release();
+    wchar_t exe[32768];
+    DWORD len=GetModuleFileNameW(NULL,exe,32768);
+    // Explorer expects an indirect string for RelaunchDisplayNameResource.
+    // Set the ID last and use a fresh group to avoid stale implicit shortcuts.
+    if(!len||len>=32768||
+       FAILED(SetPropStr(ps,kCmd,L"\"" + wstring(exe) + L"\" --black"))||
+       FAILED(SetPropStr(ps,kIcon,wstring(exe)+L",-3"))||
+       FAILED(SetPropStr(ps,kName,L"@"+wstring(exe)+L",-301"))||
+       FAILED(SetPropStr(ps,kId,L"StandReminder.BlackScreen.v3"))||
+       FAILED(ps->Commit()))
+        Log(L"Не удалось настроить значок чёрного экрана на панели задач");
+    ps->Release();
 }
 static void BlackCreate(bool showNow,bool both=false) {
     if (!hBlack) {
@@ -1636,7 +1644,11 @@ static void BlackCreate(bool showNow,bool both=false) {
         blackAuto=false;
         blackBoth=true;
     }
-    ShowWindow(hBlack, SW_RESTORE); BlackCover(hBlack); SetForegroundWindow(hBlack); PostMessageW(hBlack,WM_BLACK_OPEN,0,0);
+    // Explicit menu/hotkey choices take priority over modifiers (Ctrl+Alt+B).
+    blackDirect=true;
+    ShowWindow(hBlack, SW_RESTORE); BlackCover(hBlack); SetForegroundWindow(hBlack);
+    blackDirect=false;
+    PostMessageW(hBlack,WM_BLACK_OPEN,0,0);
 }
 static void BlackAutoCheck() {
     if(gameSession())return;
@@ -2218,6 +2230,7 @@ static HMENU BuildFullMenu() {
             AppendMenuW(mn,MF_POPUP,(UINT_PTR)oled::menu(),L"Уход за OLED");
             HMENU bm = CreatePopupMenu();
             AppendMenuW(bm, MF_STRING, M_B_SHOW, L"Включить чёрный экран");
+            AppendMenuW(bm, MF_STRING, M_B_ALL, L"Чёрный экран на всех мониторах");
             AppendMenuW(bm, MF_STRING | (GetCfg(L"BlackOnStart", 1) ? MF_CHECKED : 0), M_B_START, L"Иконка на панели задач при запуске");
             for(int id=M_PERF;id<=M_DESKTOP;++id)
                 AppendMenuW(bm,MF_STRING|(protection::on(id)?MF_CHECKED:0),id,protection::labels[id-M_PERF]);
@@ -2298,9 +2311,9 @@ static void HandleCmd(HWND h, int c) {
         else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
         else if(c==Rollback){
             if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
-            if(MessageBoxW(h,L"Установить версию 3.7 и перезапустить программу? Настройки останутся в реестре. Shift + клик для двух экранов станет недоступен.",L"Возврат к 3.7",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(MessageBoxW(h,L"Установить версию 3.8 и перезапустить программу? Настройки останутся в реестре. Запасной способ через Ctrl станет недоступен.",L"Возврат к 3.8",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
             if(updBusy||oled::finish||oled::busy)return;
-            rollback=true;updPopupPending=false;updVersion=L"3.7";updUrl=UPDATE_RAW L"release/Napominalka-3.7.exe";UpdStartDownload();
+            rollback=true;updPopupPending=false;updVersion=L"3.8";updUrl=UPDATE_RAW L"release/Napominalka-3.8.exe";UpdStartDownload();
             if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
         }
         return;
@@ -2347,6 +2360,7 @@ static void HandleCmd(HWND h, int c) {
                 if (changed && canShow) ShowPopup(P_QUITS);
             }
             else if (c == M_B_SHOW) BlackCreate(true);
+            else if (c == M_B_ALL) BlackCreate(true,true);
             else if (c == M_B_MOVE) {
                 bool on=!GetCfg(L"BlackMove",1);SetCfg(L"BlackMove",on);
                 if(hBlack && IsWindowVisible(hBlack) && !IsIconic(hBlack) && !blackAuto&&!blackBoth){
@@ -2851,9 +2865,9 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
-    Btn(L"История изменений",L"Версии 3.3–3.8",L"Открыть",maintenance::Changes);
+    Btn(L"История изменений",L"Версии 3.3–3.9",L"Открыть",maintenance::Changes);
     Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
-    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.7…",maintenance::Rollback);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.8…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;
@@ -3163,6 +3177,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             if (timerEnd) { wstring tl = L"Остановить таймер (" + TimerLeft() + L")"; AppendMenuW(mn, MF_STRING, M_TIMER_STOP, tl.c_str()); }
             else { wstring tq = L"Таймер на " + Min((int)GetCfg(L"TimerMin", 4)); AppendMenuW(mn, MF_STRING, M_TIMER_LAST, tq.c_str()); }
             AppendMenuW(mn, MF_STRING, M_B_SHOW, L"Чёрный экран");
+            AppendMenuW(mn, MF_STRING, M_B_ALL, L"Чёрный экран на всех мониторах");
             AppendMenuW(mn,MF_POPUP,(UINT_PTR)oled::menu(),L"Уход за OLED");
             AppendMenuW(mn, MF_SEPARATOR, 0, NULL);
             HMENU full = BuildFullMenu();
@@ -3204,7 +3219,7 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS *ep) {
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     // Explorer can relaunch the taskbar command instead of restoring the window.
     const bool launchBlack=cmd&&wcsstr(cmd,L"--black");
-    const bool both=launchBlack&&BlackShift();
+    const bool both=launchBlack&&BlackDualKey();
     SetUnhandledExceptionFilter(CrashFilter);
     hInst = hi;
 #ifdef TEST_MODE
