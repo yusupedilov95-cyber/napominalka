@@ -1,2 +1,2 @@
-3.7
-https://raw.githubusercontent.com/yusupedilov95-cyber/napominalka/main/release/Napominalka-3.7.exe
+3.8
+https://raw.githubusercontent.com/yusupedilov95-cyber/napominalka/main/release/Napominalka-3.8.exe

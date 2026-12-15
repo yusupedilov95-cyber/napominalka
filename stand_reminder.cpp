@@ -93,7 +93,7 @@ static Popup *cur = nullptr;
 static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // напоминание ждёт, пока закроют полноэкранное приложение
-#define APP_VERSION L"3.7"
+#define APP_VERSION L"3.8"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -1119,13 +1119,13 @@ static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); r
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
     bool ok=false;
-    if(maintenance::rollback&&maintenance::version36(maintenance::previous()))
+    if(maintenance::rollback&&maintenance::version37(maintenance::previous()))
         ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
     else {
         DeleteUrlCacheEntryW(updUrl.c_str());
         ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
     }
-    if(maintenance::rollback&&ok&&!maintenance::version36(dst)){DeleteFileW(dst.c_str());ok=false;}
+    if(maintenance::rollback&&ok&&!maintenance::version37(dst)){DeleteFileW(dst.c_str());ok=false;}
     if (ok) {                                       // проверка: это exe и он не обрезан
         HANDLE f = CreateFileW(dst.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         char mz[2] = {}; DWORD n = 0; LARGE_INTEGER sz = {};
@@ -1271,7 +1271,7 @@ static void ShowPopup(Kind kind) {
         break; }
     case P_NEWS:
         p->title=L"Что нового в версии " APP_VERSION;
-        p->text=L"В играх приостанавливаем фоновую работу. В настройках можно включить поэтапное затемнение и защиту основного экрана.";
+        p->text=L"Удерживайте Shift и нажмите на луну на панели задач. Оба экрана станут чёрными без переноса окон. Щёлкните по любому экрану для возврата.";
         p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
         p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
     case P_OLED:
@@ -1496,7 +1496,12 @@ static HICON MakeBlackIcon(int sz) {
 }
 static POINT blackAutoPt;     // включён сам по бездействию
 static constexpr UINT WM_BLACK_OPEN=WM_APP+42;
-static bool blackManual=false;
+static bool blackManual=false, blackBoth=false;
+static bool BlackShift(){return (GetAsyncKeyState(VK_SHIFT)&0x8000)!=0;}
+static RECT BlackDesktop(){
+    int x=GetSystemMetrics(SM_XVIRTUALSCREEN),y=GetSystemMetrics(SM_YVIRTUALSCREEN);
+    return {x,y,x+GetSystemMetrics(SM_CXVIRTUALSCREEN),y+GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+}
 static HMONITOR BlackPrimary(){return MonitorFromPoint(POINT{0,0},MONITOR_DEFAULTTOPRIMARY);}
 static BOOL CALLBACK BlackMonitor(HMONITOR monitor,HDC,LPRECT,LPARAM data){
     auto &p=*(oled::Pair*)data;
@@ -1506,11 +1511,21 @@ static BOOL CALLBACK BlackMonitor(HMONITOR monitor,HDC,LPRECT,LPARAM data){
 }
 static void BlackEnd(){
     blackManual=false;
+    if(blackBoth){
+        blackBoth=false;
+        if(hBlack)SetWindowPos(hBlack,HWND_NOTOPMOST,0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE);
+    }
     if(!oled::blackTransfer)return;
     if(!oled::restoreWindows(BlackPrimary()))return;
     oled::blackTransfer=false;
 }
 static void BlackCover(HWND h) {
+    if(blackBoth){
+        RECT r=BlackDesktop(),cur;
+        if(!IsRectEmpty(&r)&&GetWindowRect(h,&cur)&&!EqualRect(&r,&cur))
+            SetWindowPos(h,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE);
+        return;
+    }
     POINT pt={};
     if(blackAuto||!GetCfg(L"BlackMove",1))GetCursorPos(&pt);
     MONITORINFO mi={sizeof(mi)};
@@ -1523,6 +1538,11 @@ static void BlackOpen(HWND h){
     // after Windows has actually made the window visible.
     if(h!=hBlack||blackManual||blackAuto||IsIconic(h)||!IsWindowVisible(h))return;
     protection::reset();blackManual=true;
+    if(blackBoth){
+        BlackCover(h);
+        SetWindowPos(h,HWND_TOPMOST,0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE);
+        return;
+    }
     if(!GetCfg(L"BlackMove",1)||oled::busy||oled::finish||oled::warning||oled::blackTransfer)return;
     oled::Pair pair;
     pair.asus=BlackPrimary();
@@ -1536,12 +1556,19 @@ static LRESULT CALLBACK BlackProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); FillRect(dc, &ps.rcPaint, (HBRUSH)GetStockObject(BLACK_BRUSH)); EndPaint(h, &ps); return 0; }
     case WM_SETCURSOR: if (LOWORD(lp) == HTCLIENT) { SetCursor(NULL); return TRUE; } break;   // курсор не светится
     case WM_BLACK_OPEN: BlackOpen(h); return 0;
+    case WM_DISPLAYCHANGE:
+        if(blackBoth&&!IsIconic(h))BlackCover(h);
+        break;
+    case WM_SYSCOMMAND:
+        if((wp&0xfff0)==SC_RESTORE&&IsIconic(h)&&!blackAuto&&BlackShift())blackBoth=true;
+        break;
     case WM_SHOWWINDOW:
         if(!wp && lp==0)BlackEnd();
         else if(wp && !blackAuto)PostMessageW(h,WM_BLACK_OPEN,0,0);
         break;
     case WM_SIZE:
         if(wp!=SIZE_MINIMIZED){
+            if(h==hBlack&&!blackManual&&!blackAuto&&BlackShift())blackBoth=true;
             BlackCover(h);
             if(!blackAuto&&!blackManual)PostMessageW(h,WM_BLACK_OPEN,0,0);
         }else BlackEnd();
@@ -1582,7 +1609,7 @@ static void BlackSetAppId(HWND h) {
     SetPropStr(ps, kId, L"StandReminder.BlackScreen.v2");
     ps->Commit(); ps->Release();
 }
-static void BlackCreate(bool showNow) {
+static void BlackCreate(bool showNow,bool both=false) {
     if (!hBlack) {
         static bool reg = false;
         if (!reg) {
@@ -1603,6 +1630,11 @@ static void BlackCreate(bool showNow) {
         SendMessageW(hBlack, WM_SETICON, ICON_BIG, (LPARAM)blackIconBig);
         SendMessageW(hBlack, WM_SETICON, ICON_SMALL, (LPARAM)blackIconSmall);
         if (!showNow) { ShowWindow(hBlack, SW_SHOWMINNOACTIVE); return; }
+    }
+    if(both&&!blackBoth){
+        if(blackManual)BlackEnd();
+        blackAuto=false;
+        blackBoth=true;
     }
     ShowWindow(hBlack, SW_RESTORE); BlackCover(hBlack); SetForegroundWindow(hBlack); PostMessageW(hBlack,WM_BLACK_OPEN,0,0);
 }
@@ -2266,9 +2298,9 @@ static void HandleCmd(HWND h, int c) {
         else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
         else if(c==Rollback){
             if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
-            if(MessageBoxW(h,L"Установить версию 3.6 и перезапустить программу? Настройки останутся в реестре. Игровой режим и новое затемнение будут недоступны.",L"Возврат к 3.6",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(MessageBoxW(h,L"Установить версию 3.7 и перезапустить программу? Настройки останутся в реестре. Shift + клик для двух экранов станет недоступен.",L"Возврат к 3.7",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
             if(updBusy||oled::finish||oled::busy)return;
-            rollback=true;updPopupPending=false;updVersion=L"3.6";updUrl=UPDATE_RAW L"release/Napominalka-3.6.exe";UpdStartDownload();
+            rollback=true;updPopupPending=false;updVersion=L"3.7";updUrl=UPDATE_RAW L"release/Napominalka-3.7.exe";UpdStartDownload();
             if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
         }
         return;
@@ -2317,7 +2349,7 @@ static void HandleCmd(HWND h, int c) {
             else if (c == M_B_SHOW) BlackCreate(true);
             else if (c == M_B_MOVE) {
                 bool on=!GetCfg(L"BlackMove",1);SetCfg(L"BlackMove",on);
-                if(hBlack && IsWindowVisible(hBlack) && !IsIconic(hBlack) && !blackAuto){
+                if(hBlack && IsWindowVisible(hBlack) && !IsIconic(hBlack) && !blackAuto&&!blackBoth){
                     BlackEnd();
                     if(on){BlackCover(hBlack);PostMessageW(hBlack,WM_BLACK_OPEN,0,0);}
                 }
@@ -2819,9 +2851,9 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
-    Btn(L"История изменений",L"Версии 3.3–3.7",L"Открыть",maintenance::Changes);
+    Btn(L"История изменений",L"Версии 3.3–3.8",L"Открыть",maintenance::Changes);
     Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
-    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.6…",maintenance::Rollback);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.7…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;
@@ -3017,7 +3049,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         else if(wp==PBT_APMRESUMEAUTOMATIC){oled::previous=0;oled::refresh();oled::quietUntil=GetTickCount64()+120000;}
         return TRUE;
     case WM_ENDSESSION: if(wp)oled::save();return 0;
-    case WM_SHOWBLACK: BlackCreate(true); return 0;
+    case WM_SHOWBLACK: BlackCreate(true,wp!=0); return 0;
     case WM_ALREADY:                                 // кто-то запустил программу ещё раз
         if (!ShouldDefer()) {                        // в игре — молчим
             nid.uFlags = NIF_INFO; wcscpy(nid.szInfoTitle, L"Напоминалка уже работает");
@@ -3170,6 +3202,9 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS *ep) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
+    // Explorer can relaunch the taskbar command instead of restoring the window.
+    const bool launchBlack=cmd&&wcsstr(cmd,L"--black");
+    const bool both=launchBlack&&BlackShift();
     SetUnhandledExceptionFilter(CrashFilter);
     hInst = hi;
 #ifdef TEST_MODE
@@ -3182,9 +3217,9 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         SetLastError(0);
     }
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (cmd && wcsstr(cmd, L"--black")) {        // нажали закреплённую иконку «Чёрный экран»
+        if (launchBlack) {        // нажали закреплённую иконку «Чёрный экран»
             HWND m = FindWindowW(L"StandMain", NULL);
-            if (m) { AllowSetForegroundWindow(ASFW_ANY); PostMessageW(m, WM_SHOWBLACK, 0, 0); }
+            if (m) { AllowSetForegroundWindow(ASFW_ANY); PostMessageW(m, WM_SHOWBLACK, both, 0); }
             return 0;
         }
         // Никаких окон: сообщение забирало фокус и сворачивало игру. Просто сообщаем работающей копии и выходим.
@@ -3232,7 +3267,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         GamePoll(); SetTimer(hMain, T_GAMES, 30000, NULL);
         if(!gamePause())NightUpdate(true);
         SetTimer(hMain, T_NIGHT, 30000, NULL);
-        if (cmd && wcsstr(cmd, L"--black")) BlackCreate(true);
+        if (launchBlack) BlackCreate(true,both);
         else if (GetCfg(L"BlackOnStart", 1)) BlackCreate(false);
         SetTimer(hMain, T_MAIN, 1000, NULL);
         if (cmd && wcsstr(cmd, L"--fastidle")) awaySecOverride = 6;
