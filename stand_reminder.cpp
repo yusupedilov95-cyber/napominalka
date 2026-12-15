@@ -90,7 +90,7 @@ static Popup *cur = nullptr;
 static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false;   // таймер
 static int pendingKind = -1;            // напоминание ждёт, пока закроют полноэкранное приложение
-#define APP_VERSION L"3.3"
+#define APP_VERSION L"3.4"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -275,6 +275,15 @@ static bool ShouldDefer() {
         if (ForegroundIsDota()) return false;     // Дота в меню — можно напоминать
     }
     return IsFullscreenApp();
+}
+// Короткий Alt+Tab не должен запускать окно и голос. После игры ждём
+// пять непрерывных секунд вне полного экрана. Обычная работа — без задержки.
+static bool StandPopupReady(bool blocked, ULONGLONG now) {
+    static bool waiting = false;
+    static ULONGLONG readyAt = 0;
+    if (blocked) { waiting = true; return false; }
+    if (waiting) { waiting = false; readyAt = now + 5000; }
+    return now >= readyAt;
 }
 static void GsiStart(HWND h) {
     WSADATA w; if (WSAStartup(MAKEWORD(2, 2), &w)) return;
@@ -1001,7 +1010,13 @@ static void RemAdd(time_t at, const wstring &text, int every = 0) {
     wstring id = L"r" + std::to_wstring((long long)time(NULL)) + L"_" + std::to_wstring(GetTickCount() % 100000) + L"_" + std::to_wstring(n++);
     RemSave(id, at, text.empty() ? (every ? L"Тренировка" : L"Напоминание") : text, every, at);
 }
-static void RemDelete(const wstring &id) { DelRegV(REM_KEY, id); remFired.erase(id); }
+// Убираем и отложенное, и открытое окно старого события.
+static void RemCancelPending(const wstring &id) {
+    remQueue.erase(std::remove(remQueue.begin(), remQueue.end(), id), remQueue.end());
+    remFired.erase(id);
+    if (cur && cur->kind == P_CUSTOM && cur->customId == id) DismissAnimated();
+}
+static void RemDelete(const wstring &id) { DelRegV(REM_KEY, id); RemCancelPending(id); }
 static time_t AddMonths(time_t t, int months) {
     struct tm m = *localtime(&t); int day = m.tm_mday;
     m.tm_mon += months; m.tm_mday = 1; mktime(&m);
@@ -1110,8 +1125,16 @@ static void UpdInstall() {                      // заменить себя н�
     DestroyWindow(hMain);
 }
 
+// Уже озвученное «Пора встать» повторяем по обычному интервалу.
+// У «Можно садиться» следующий час уже запланирован.
+static void RepeatLater() {
+    Schedule(IGNORE_MIN, ACT_REMIND);
+    Log(L"Окно «Пора встать» закрыто без ответа — повтор через " + std::to_wstring(IGNORE_MIN) + L" мин");
+}
 static wstring showCustomId;
 static void ShowPopup(Kind kind) {
+    if (cur && cur->kind == P_REMIND && kind != P_REMIND && kind != P_DONE && kind != P_QUIT)
+        RepeatLater();  // таймер или статистика вытеснили напоминание
     if (cur && cur->kind == P_CUSTOM && !cur->closing) remQueue.insert(remQueue.begin(), cur->customId);   // вернётся позже
     if (cur) { DestroyWindow(cur->hwnd); cur = nullptr; }
     Popup *p = new Popup(); p->kind = kind;
@@ -1326,10 +1349,12 @@ static LRESULT CALLBACK PopupProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             Render(p);
             if (el >= 1) { KillTimer(h, T_ANIM); if (p->closing) DestroyWindow(h); }
         } else if (wp == T_TOP) {
-            // запустили игру, пока окно висит: убираем его с экрана (не мешаем игре и не трогаем FPS)
-            // и покажем снова, когда игру свернут
+            // Убираем уже показанное окно без повторной постановки в очередь.
             if (!p->closing && !p->dragging && cur == p && (p->kind == P_REMIND || p->kind == P_DONE) && ShouldDefer()) {
-                pendingKind = p->kind; cur = nullptr; DestroyWindow(h); UpdateTip(); return 0;
+                bool remind = p->kind == P_REMIND;
+                cur = nullptr; DestroyWindow(h);
+                if (remind) RepeatLater();
+                return 0;
             }
             SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         } else if (wp == T_TICK && !p->closing) {
@@ -1342,7 +1367,7 @@ static LRESULT CALLBACK PopupProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 KillTimer(h, T_TICK);
                 if (cur == p) {
                     DismissAnimated();
-                    if (p->kind == P_REMIND) { Schedule(IGNORE_MIN, ACT_REMIND); Log(L"Напоминание проигнорировано — повтор через " + std::to_wstring(IGNORE_MIN) + L" мин"); }  // проигнорировали
+                    if (p->kind == P_REMIND) RepeatLater();
                     if (p->kind == P_QUIT && dueAction == ACT_NONE && pendingKind < 0) Schedule(SNOOZE_MIN, ACT_REMIND);   // окно «Выключить?» без ответа
                 }
             }
@@ -1678,7 +1703,7 @@ static bool AskRepeat(HWND h, int every) {       // повторяющееся: 
 static void RemShift(const Reminder &r, int days) {     // сдвинуть расписание на N дней
     struct tm m = *localtime(&r.base); m.tm_mday += days; m.tm_isdst = -1; time_t nb = mktime(&m);
     time_t at = nb; if (at <= time(NULL)) at = NextOccur(nb, r.every);
-    RemSave(r.id, at, r.text, r.every, at); remFired.erase(r.id);
+    RemSave(r.id, at, r.text, r.every, at); RemCancelPending(r.id);
 }
 static bool AskReminder(HWND h, time_t at, bool pickTime) {
     wstring text; SYSTEMTIME st = {};
@@ -1809,6 +1834,7 @@ static bool ImportStats(HWND h) {
         for (auto &g : gDay) SetRegQ(GD_KEY, g.first, g.second);
     }
     if (!rems.empty()) {                             // напоминания из файла заменяют текущие
+        if (cur && cur->kind == P_CUSTOM) DismissAnimated();
         RegDeleteKeyW(HKEY_CURRENT_USER, REM_KEY); remFired.clear(); remQueue.clear();
         for (auto &r : rems) if (!r.id.empty()) RemSave(r.id, r.at, r.text, r.every, r.base);
     }
@@ -2117,7 +2143,11 @@ static void HandleCmd(HWND h, int c) {
                 bool on = !GetCfg(L"BlackOnStart", 1); SetCfg(L"BlackOnStart", on);
                 if (on) BlackCreate(false); else if (hBlack) DestroyWindow(hBlack);
             }
-            else if (c == M_REP_TOGGLE) { bool on = !RepeatOn(); SetCfg(L"RepeatOn", on); Log(on ? L"Повторяющиеся напоминания включены" : L"Повторяющиеся напоминания выключены"); }
+            else if (c == M_REP_TOGGLE) {
+                bool on = !RepeatOn(); SetCfg(L"RepeatOn", on);
+                if (!on) for (const auto &r : RemList()) if (r.every) RemCancelPending(r.id);
+                Log(on ? L"Повторяющиеся напоминания включены" : L"Повторяющиеся напоминания выключены");
+            }
             else if (c == M_R_REP1 || c == M_R_REP2 || c == M_R_REP7) { if (!RepeatOn()) SetCfg(L"RepeatOn", 1); AskRepeat(h, c == M_R_REP1 ? 1 : c == M_R_REP2 ? 2 : 7); }
             else if (c >= M_R_SHIFT0 && c < M_R_SHIFT0 + 40) { size_t i = c - M_R_SHIFT0; if (i < menuRems.size() && menuRems[i].every) RemShift(menuRems[i], 1); }
             else if (c >= M_R_1H && c < M_R_DEL0 + 40) {
@@ -2772,17 +2802,15 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         RemCheck();
         if (updPopupPending && !ShouldDefer() && !away && (!cur || cur->kind == P_STATS || cur->kind == P_POSDEMO)) { updPopupPending = false; ShowPopup(P_UPDATE); }
         BlackAutoCheck();
-        if (!remQueue.empty() && !ShouldDefer() && !(cur && (cur->kind == P_QUIT || cur->kind == P_TIMER || cur->kind == P_CUSTOM || cur->kind == P_REMIND || cur->kind == P_DONE || cur->dragging))) {
+        if (!timerPending && !remQueue.empty() && !ShouldDefer() && !(cur && (cur->kind == P_QUIT || cur->kind == P_TIMER || cur->kind == P_CUSTOM || cur->kind == P_REMIND || cur->kind == P_DONE || cur->dragging))) {
             wstring id = remQueue.front(); remQueue.erase(remQueue.begin());
             Reminder r;
-            if (RemGet(id, r)) {
-                if (cur && (cur->kind == P_REMIND || cur->kind == P_DONE)) pendingKind = cur->kind;
+            if (RemGet(id, r) && r.at <= time(NULL) && (!r.every || RepeatOn())) {
                 showCustomId = id; ShowPopup(P_CUSTOM);
             }
         }
         if (timerPending && !ShouldDefer() && !(cur && (cur->kind == P_QUIT || cur->kind == P_CUSTOM || cur->dragging))) {
             timerPending = false;
-            if (cur && (cur->kind == P_REMIND || cur->kind == P_DONE)) pendingKind = cur->kind;   // вернём напоминание после таймера
             ShowPopup(P_TIMER);
         }
         if (dueAction != ACT_NONE && time(NULL) >= dueAt) {
@@ -2791,18 +2819,21 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             else { sittingSince = time(NULL); pendingKind = P_DONE; Schedule(WORK_MIN, ACT_REMIND); }
             UpdateTip();
         }
-        // показываем, только когда нет полноэкранного приложения и в Доте не идёт матч
-        static bool deferLogged = false;
-        if (pendingKind < 0) deferLogged = false;
-        else if (!deferLogged && ShouldDefer()) {
-            deferLogged = true;
-            Log(GsiActive() && gsiInMatch ? wstring(L"Отложено: идёт матч Dota 2") : L"Отложено: открыто на весь экран — " + ForegroundExe());
-        }
-        // своё напоминание, которое висит дольше 2 минут, уступает место «Пора встать»
-        if (pendingKind >= 0 && !ShouldDefer() && !(cur && (cur->kind == P_QUIT || cur->kind == P_TIMER || (cur->kind == P_CUSTOM && GetTickCount() - cur->shownAt <= 120000) || cur->dragging))) {
-            int k = pendingKind; pendingKind = -1;
-            ShowPopup((Kind)k); UpdateTip();
-            Log(k == P_REMIND ? L"Показано окно «Пора встать»" : L"Показано окно «Можно садиться»");
+        {
+            const bool blocked = ShouldDefer();
+            const bool ready = StandPopupReady(blocked, GetTickCount64());
+            static bool deferLogged = false;
+            if (pendingKind < 0) deferLogged = false;
+            else if (!deferLogged && blocked) {
+                deferLogged = true;
+                Log(GsiActive() && gsiInMatch ? wstring(L"Отложено: идёт матч Dota 2") : L"Отложено: открыто на весь экран — " + ForegroundExe());
+            }
+            // своё напоминание, которое висит дольше 2 минут, уступает место «Пора встать»
+            if (pendingKind >= 0 && ready && !(cur && (cur->kind == P_QUIT || cur->kind == P_TIMER || (cur->kind == P_CUSTOM && GetTickCount() - cur->shownAt <= 120000) || cur->dragging))) {
+                int k = pendingKind; pendingKind = -1;
+                ShowPopup((Kind)k); UpdateTip();
+                Log(k == P_REMIND ? L"Показано окно «Пора встать»" : L"Показано окно «Можно садиться»");
+            }
         }
         // Страховка: если по какой-то причине напоминание нигде не запланировано — запланировать снова
         {
