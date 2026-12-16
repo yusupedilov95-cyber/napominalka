@@ -93,7 +93,7 @@ static Popup *cur = nullptr;
 static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // напоминание ждёт, пока закроют полноэкранное приложение
-#define APP_VERSION L"3.11"
+#define APP_VERSION L"3.12"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -1119,13 +1119,13 @@ static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); r
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
     bool ok=false;
-    if(maintenance::rollback&&maintenance::version310(maintenance::previous()))
+    if(maintenance::rollback&&maintenance::version311(maintenance::previous()))
         ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
     else {
         DeleteUrlCacheEntryW(updUrl.c_str());
         ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
     }
-    if(maintenance::rollback&&ok&&!maintenance::version310(dst)){DeleteFileW(dst.c_str());ok=false;}
+    if(maintenance::rollback&&ok&&!maintenance::version311(dst)){DeleteFileW(dst.c_str());ok=false;}
     if (ok) {                                       // проверка: это exe и он не обрезан
         HANDLE f = CreateFileW(dst.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         char mz[2] = {}; DWORD n = 0; LARGE_INTEGER sz = {};
@@ -1271,12 +1271,12 @@ static void ShowPopup(Kind kind) {
         break; }
     case P_NEWS:
         p->title=L"Что нового в версии " APP_VERSION;
-        p->text=L"Теперь очистку OLED можно запустить вручную даже во время игры. Автоочистка по-прежнему ждёт выхода из игры.";
+        p->text=L"После штатной очистки OLED окна возвращаются и отсчёт начинается автоматически. Проверить результат вручную нужно только при неопределённом исходе.";
         p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
         p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
     case P_OLED:
-        p->title = oled::requested ? L"Очистка завершилась?" : oled::warning ? L"Автоочистка через 20 с" : L"Пора очистить пиксели";
-        p->text = oled::requested ? L"Проверьте счётчик в меню ASUS. Подтвердите результат для нового отсчёта." :
+        p->title = oled::requested ? L"Проверьте результат очистки" : oled::warning ? L"Автоочистка через 20 с" : L"Пора очистить пиксели";
+        p->text = oled::requested ? L"Программа не смогла оценить результат. Проверьте счётчик ASUS. Команда не будет отправлена повторно." :
             oled::warning ? L"Чтобы отменить запуск, пошевелите мышью или нажмите клавишу. Экран погаснет примерно на 6 минут." :
             L"ASUS XG27AQDPG работает около " + HM(oled::elapsed) + L". Очистка займёт примерно 6 минут.";
         p->glyph = G_CLOCK; p->c1 = Color(255, 0x38, 0xBD, 0xF8); p->c2 = Color(255, 0x25, 0x63, 0xEB);
@@ -2325,9 +2325,9 @@ static void HandleCmd(HWND h, int c) {
         else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
         else if(c==Rollback){
             if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
-            if(MessageBoxW(h,L"Установить версию 3.10 и перезапустить программу? Настройки останутся в реестре. Ручная очистка во время игры станет недоступна.",L"Возврат к 3.10",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(MessageBoxW(h,L"Установить версию 3.11 и перезапустить программу? Настройки останутся в реестре. После очистки снова потребуется подтверждать результат.",L"Возврат к 3.11",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
             if(updBusy||oled::finish||oled::busy)return;
-            rollback=true;updPopupPending=false;updVersion=L"3.10";updUrl=UPDATE_RAW L"release/Napominalka-3.10.exe";UpdStartDownload();
+            rollback=true;updPopupPending=false;updVersion=L"3.11";updUrl=UPDATE_RAW L"release/Napominalka-3.11.exe";UpdStartDownload();
             if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
         }
         return;
@@ -2865,7 +2865,7 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Toggle(L"Автоочистка при отсутствии", L"2 мин без ввода + 20 с на отмену",oled::automatic,oled::Auto);
     Toggle(L"Перенести окна на время очистки", L"Возвращать только окна с ASUS",oled::moving,oled::Transfer);
     Btn(L"Проверить перенос",L"На 10 секунд без очистки",L"Проверить",oled::Preview);
-    if(oled::finish)Btn(L"Перенос окон",L"Если экран уже включён",L"Вернуть окна",oled::Restore);
+    if(oled::finish){if(oled::preview||!oled::moved.empty())Btn(L"Перенос окон",L"Если экран уже включён",L"Вернуть окна",oled::Restore);}
     else if(oled::requested)Btn(L"Результат очистки",L"Проверьте счётчик ASUS",L"Подтвердить…",oled::Done);
     else Btn(L"Очистка пикселей",L"Экран погаснет примерно на 6 минут",L"Очистить…",oled::Start);
     y += S(10); HSection(c, x, y, w, L"Чёрный экран (OLED)"); y += S(30);
@@ -2880,9 +2880,9 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
-    Btn(L"История изменений",L"Версии 3.3–3.11",L"Открыть",maintenance::Changes);
+    Btn(L"История изменений",L"Версии 3.3–3.12",L"Открыть",maintenance::Changes);
     Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
-    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.10…",maintenance::Rollback);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.11…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;
@@ -3079,7 +3079,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             if(IsEqualGUID(data->PowerSetting,oled::displayState)&&data->DataLength==sizeof(DWORD)){
                 oled::lit=data->Data[0]!=0;oled::previous=0;
             }
-        }else if(wp==PBT_APMSUSPEND){protection::reset();oled::save();oled::previous=0;}
+        }else if(wp==PBT_APMSUSPEND){oled::sentOK=false;protection::reset();oled::save();oled::previous=0;}
         else if(wp==PBT_APMRESUMEAUTOMATIC){oled::previous=0;oled::refresh();oled::quietUntil=GetTickCount64()+120000;}
         return TRUE;
     case WM_ENDSESSION: if(wp)oled::save();return 0;

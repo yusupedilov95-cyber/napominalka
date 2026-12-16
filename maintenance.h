@@ -5,6 +5,7 @@ enum { Work=2000, Break, Snooze, Ignore, Keys, KeyList, Folder, Changes, Rollbac
 static bool shortcuts=false,rollback=false,news=false;
 static const UINT keys[]={'N','R','T','B'};
 static const wchar_t *history=
+    L"3.12\nАвтоматический возврат окон и новый отсчёт после штатного цикла OLED. Ручная проверка при неопределённом результате.\n\n"
     L"3.11\nРучная очистка OLED доступна во время игры и в полноэкранном режиме. Уточнены сообщения о подключении монитора.\n\n"
     L"3.10\nИсправлено сворачивание чёрного экрана при удержании Shift или Ctrl и автоповторе клавиш.\n\n"
     L"3.9\nИсправлены свойства ярлыка луны. Дополнительно доступны Ctrl + клик и команда для всех мониторов в меню возле часов.\n\n"
@@ -55,11 +56,11 @@ static void backup(){
     HANDLE t=CreateThread(NULL,0,backupProc,NULL,0,NULL);
     if(t)CloseHandle(t);else InterlockedExchange(&exporting,0);
 }
-static bool version310(const wstring &path){
-    const BYTE expected[]={0x46,0xbe,0x62,0x40,0x63,0x5d,0x23,0xa4,0x4b,0x4a,0xbf,0x4b,0x57,0x05,0xb8,0x43,0xeb,0xcf,0xad,0xde,0xee,0x0b,0x91,0x69,0xf7,0x1a,0xf7,0xaf,0x37,0x27,0xc9,0x20};
+static bool version311(const wstring &path){
+    const BYTE expected[]={0x45,0xef,0x8e,0xfa,0x79,0x63,0x17,0x83,0xdc,0xfe,0xce,0x50,0x7b,0xdd,0x82,0x5d,0x0d,0xba,0x5b,0x67,0x04,0xcf,0x2e,0xcc,0xb2,0xb7,0xd6,0x00,0xb1,0x4b,0x43,0xe0};
     HANDLE f=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
     if(f==INVALID_HANDLE_VALUE)return false;
-    DWORD n=0;std::vector<BYTE> bytes(3556864);
+    DWORD n=0;std::vector<BYTE> bytes(3558912);
     bool ok=GetFileSize(f,NULL)==bytes.size()&&ReadFile(f,bytes.data(),(DWORD)bytes.size(),&n,NULL)&&n==bytes.size();
     CloseHandle(f);if(!ok)return false;
     BCRYPT_ALG_HANDLE alg=nullptr;BCRYPT_HASH_HANDLE hash=nullptr;BYTE digest[32]={};
@@ -69,10 +70,10 @@ static bool version310(const wstring &path){
     if(hash)BCryptDestroyHash(hash);
     BCryptCloseAlgorithmProvider(alg,0);return ok;
 }
-static wstring previous(){wstring dir=folder();return dir.empty()?wstring():dir+L"\\Napominalka-3.10.exe";}
+static wstring previous(){wstring dir=folder();return dir.empty()?wstring():dir+L"\\Napominalka-3.11.exe";}
 static void retain(){
     auto old=ExePath()+L".old",dest=previous();
-    if(!dest.empty()&&version310(old))CopyFileW(old.c_str(),dest.c_str(),FALSE);
+    if(!dest.empty()&&version311(old))CopyFileW(old.c_str(),dest.c_str(),FALSE);
 }
 static void disableKeys(){
     for(int i=0;i<4;i++)UnregisterHotKey(hMain,400+i);

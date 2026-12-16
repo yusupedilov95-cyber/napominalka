@@ -137,10 +137,11 @@ static bool ask(const wstring &s){
     return MessageBoxW(NULL,s.c_str(),caption,MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2|MB_TOPMOST)==IDYES;
 }
 static void later(){snooze=time(NULL)+1800;save();}
-static void confirm(){
+static void confirm(bool estimated=false){
     last=time(NULL);requested=0;elapsed=0;snooze=0;previous=0;
     SetCfg(L"OledConfirmed",(DWORD)last);save();
-    Log(L"OLED: очистка подтверждена пользователем");
+    Log(estimated?L"OLED: после ожидания ASUS отвечает, новый отсчёт по оценке программы":
+                  L"OLED: очистка подтверждена пользователем");
 }
 
 // Track only windows originally on ASUS. A window property disappears on destruction,
@@ -213,7 +214,9 @@ static bool shift(Pair p){
 }
 // Manual blackout and pixel cleaning never own the same snapshot at once.
 static bool blackTransfer=false;
-static bool manualCycle=false; // only the confirmed cycle may restore during a game
+// Never infer success from a pending registry entry (restart, older version or lost reply).
+static bool sentOK=false, deferredRestore=false;
+static unsigned returnFailures=0;
 static bool restoreWindows(HMONITOR destination){
     if(!moved.empty()){
         if(!destination)return false;
@@ -228,10 +231,10 @@ static bool restoreWindows(HMONITOR destination){
 }
 static bool restore(){
     if(blackTransfer || (!moved.empty()&&!restoreWindows(screens().asus)))return false;
-    finish=0;preview=false;manualCycle=false;nextProbe=0;return true;
+    finish=0;preview=false;sentOK=false;returnFailures=0;deferredRestore=false;nextProbe=0;return true;
 }
 
-// Only a confirmed manual cycle may access the display during a game.
+// A return probe only reads the panel after the waiting period.
 constexpr UINT Prepare=WM_APP+31,Result=WM_APP+32;
 static ULONGLONG warning=0, quietUntil=0, lastNotice=0;
 static bool checkingReturn=false, autoJob=false, announcing=false;
@@ -335,7 +338,7 @@ static bool autoAllowed(){
 }
 static bool prepare(WPARAM wp,LPARAM lp){
     if(blackTransfer||!busy||testMode||!lit||!connected)return false;
-    if(checkingReturn)return lp!=-1&&(manualCycle||!occupied());
+    if(checkingReturn)return lp!=-1&&finish&&requested&&!preview&&GetTickCount64()>=finish;
     // autoAllowed rechecks game and media state before both read and write.
     if(requested||finish||(autoJob&&!autoAllowed()))return false;
     if(lp!=-1)return true;
@@ -345,14 +348,27 @@ static bool prepare(WPARAM wp,LPARAM lp){
     if(blackAuto&&hBlack)ShowWindow(hBlack,SW_MINIMIZE);
     return true;
 }
+static void probeFailed(ULONGLONG now){
+    nextProbe=now+60000;
+    if(++returnFailures<3)return;
+    // End the wait without erasing the pending request. Do not block other reminders.
+    if(!restore()){
+        deferredRestore=true;finish=0;sentOK=false;
+    }
+    lastNotice=0;
+    Log(L"OLED: не удалось проверить возврат экрана. Проверьте результат в меню ASUS");
+}
 static void result(Outcome r,Job job){
     busy=false;checkingReturn=false;
     ULONGLONG now=GetTickCount64();
     if(job==Return){
-        if(r==Back&&(manualCycle||!occupied())&&restore()){
-            Log(L"OLED: монитор отвечает после ожидания, окна возвращены");
+        if(!finish||preview||!requested||now<finish)return;
+        const bool accepted=sentOK;
+        if(r==Back&&lit&&connected&&restore()){
             lastNotice=0;
-        }else nextProbe=now+60000;
+            if(accepted)confirm(true);
+            else Log(L"OLED: монитор отвечает, но отправка не подтверждена. Нужна проверка результата");
+        }else probeFailed(now);
         return;
     }
     if(job==CheckSound){
@@ -364,7 +380,7 @@ static void result(Outcome r,Job job){
         return;
     }
     if(r==Sent||r==Uncertain){
-        manualCycle=job==Manual;finish=now+390000;requested=time(NULL);save();
+        sentOK=r==Sent;returnFailures=0;nextProbe=0;finish=now+390000;requested=time(NULL);save();
         Log(r==Sent?L"OLED: отправлена команда очистки":L"OLED: ответ не получен, команду не повторяем");
     }else{
         if(!restore()){preview=true;finish=now+10000;}
@@ -379,12 +395,17 @@ static void result(Outcome r,Job job){
 static void command(int c){
     if(testMode||busy||announcing)return;
     if(c==Shortcut){setShortcut(!shortcut,true);return;}
+    if(deferredRestore&&(c==Preview||c==Start)&&!restore()){
+        note(L"Ожидается подключение ASUS для возврата окон.");return;
+    }
     if(blackTransfer && (c==Preview||c==Start)){
         note(L"Сначала сверните чёрный экран, чтобы вернуть окна.");return;
     }
     announcing=true;
     if(c==Restore && finish){
-        if(!restore())note(L"ASUS пока недоступен. Повторите после включения экрана.");
+        // Early window return must not skip the scheduled check or reset the counter.
+        if(!(preview?restore():restoreWindows(screens().asus)))
+            note(L"ASUS пока недоступен. Повторите после включения экрана.");
     }else if(!finish){
         if(c==Toggle){enabled=!enabled;if(!enabled){automatic=false;SetCfg(L"OledAuto",0);}SetCfg(L"OledEnabled",enabled);previous=0;refresh();}
         if(c==Transfer){moving=!moving;SetCfg(L"OledMove",moving);}
@@ -427,8 +448,13 @@ static void command(int c){
 
 static bool blackVisible(){return hBlack&&IsWindowVisible(hBlack)&&!IsIconic(hBlack);}
 static void tick(bool ready,bool away){
-    if(testMode||(!enabled&&!finish&&!requested))return;
+    if(testMode||(!enabled&&!finish&&!requested&&!deferredRestore))return;
     ULONGLONG now=GetTickCount64();
+    if(deferredRestore&&now>=nextProbe&&!busy&&!blackTransfer){
+        nextProbe=now+60000;
+        refresh();
+        if(connected)restore();
+    }
     ULONGLONG delta=previous?now-previous:0;previous=now;
     if(enabled&&connected&&lit&&!requested&&!finish&&delta<=5000){
         static DWORD ms=0;ms+=(DWORD)delta;
@@ -438,8 +464,12 @@ static void tick(bool ready,bool away){
     if(finish){
         if(now<finish||now<nextProbe)return;
         if(preview){if(!restore())nextProbe=now+10000;}
-        else if(lit&&(manualCycle||(ready&&!occupied()))){
-            refresh();nextProbe=now+60000;if(connected)launch(Return);
+        else if(lit){
+            refresh();nextProbe=now+60000;
+            if(connected){
+                launch(Return);
+                if(!busy)probeFailed(now);
+            }else probeFailed(now);
         }
         return;
     }
@@ -458,7 +488,7 @@ static void tick(bool ready,bool away){
         }
         return;
     }
-    if(!eligible()||!ready||updBusy||now<quietUntil||occupied()||protectedDisplay())return;
+    if(deferredRestore||!eligible()||!ready||updBusy||now<quietUntil||occupied()||protectedDisplay())return;
     if(automatic&&power&&(!cur||cur->kind==P_OLED)){
         LASTINPUTINFO li={sizeof(li)};
         if(GetLastInputInfo(&li)&&GetTickCount()-li.dwTime>=120000&&!mediaForeground()){launch(CheckSound,li.dwTime);return;}
@@ -470,8 +500,8 @@ static void tick(bool ready,bool away){
 static HMENU menu(){
     HMENU m=CreatePopupMenu();
     AppendMenuW(m,MF_GRAYED,0,status().c_str());
-    if(last)AppendMenuW(m,MF_GRAYED,0,(L"Подтверждено "+DateStr(last)+L" в "+Clock(last)).c_str());
-    if(finish){AppendMenuW(m,MF_STRING,Restore,L"Вернуть окна сейчас");return m;}
+    if(last)AppendMenuW(m,MF_GRAYED,0,(L"Начало отсчёта "+DateStr(last)+L" в "+Clock(last)).c_str());
+    if(finish){if(preview||!moved.empty())AppendMenuW(m,MF_STRING,Restore,L"Вернуть окна сейчас");return m;}
     if(requested)AppendMenuW(m,MF_STRING,Done,L"Подтвердить результат…");
     else AppendMenuW(m,MF_STRING,Start,L"Начать очистку…");
     AppendMenuW(m,MF_STRING|(shortcut?MF_CHECKED:0),Shortcut,L"Ctrl + Alt + O для ручной очистки");
