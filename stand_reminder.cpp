@@ -93,7 +93,7 @@ static Popup *cur = nullptr;
 static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // напоминание ждёт, пока закроют полноэкранное приложение
-#define APP_VERSION L"3.10"
+#define APP_VERSION L"3.11"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -1119,13 +1119,13 @@ static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); r
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
     bool ok=false;
-    if(maintenance::rollback&&maintenance::version39(maintenance::previous()))
+    if(maintenance::rollback&&maintenance::version310(maintenance::previous()))
         ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
     else {
         DeleteUrlCacheEntryW(updUrl.c_str());
         ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
     }
-    if(maintenance::rollback&&ok&&!maintenance::version39(dst)){DeleteFileW(dst.c_str());ok=false;}
+    if(maintenance::rollback&&ok&&!maintenance::version310(dst)){DeleteFileW(dst.c_str());ok=false;}
     if (ok) {                                       // проверка: это exe и он не обрезан
         HANDLE f = CreateFileW(dst.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         char mz[2] = {}; DWORD n = 0; LARGE_INTEGER sz = {};
@@ -1271,7 +1271,7 @@ static void ShowPopup(Kind kind) {
         break; }
     case P_NEWS:
         p->title=L"Что нового в версии " APP_VERSION;
-        p->text=L"Удержание Shift или Ctrl при клике по луне больше не сворачивает чёрный экран. Для возврата щёлкните по любому экрану или нажмите Esc.";
+        p->text=L"Теперь очистку OLED можно запустить вручную даже во время игры. Автоочистка по-прежнему ждёт выхода из игры.";
         p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
         p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
     case P_OLED:
@@ -2325,9 +2325,9 @@ static void HandleCmd(HWND h, int c) {
         else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
         else if(c==Rollback){
             if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
-            if(MessageBoxW(h,L"Установить версию 3.9 и перезапустить программу? Настройки останутся в реестре. При удержании Shift чёрный экран снова может свернуться.",L"Возврат к 3.9",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(MessageBoxW(h,L"Установить версию 3.10 и перезапустить программу? Настройки останутся в реестре. Ручная очистка во время игры станет недоступна.",L"Возврат к 3.10",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
             if(updBusy||oled::finish||oled::busy)return;
-            rollback=true;updPopupPending=false;updVersion=L"3.9";updUrl=UPDATE_RAW L"release/Napominalka-3.9.exe";UpdStartDownload();
+            rollback=true;updPopupPending=false;updVersion=L"3.10";updUrl=UPDATE_RAW L"release/Napominalka-3.10.exe";UpdStartDownload();
             if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
         }
         return;
@@ -2861,6 +2861,7 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     y += S(10); HSection(c, x, y, w, L"Уход за OLED · ASUS XG27AQDPG"); y += S(30);
     Toggle(L"Напоминать каждые "+std::to_wstring(oled::interval)+L" ч",oled::status(),oled::enabled,oled::Toggle);
     if(!oled::finish)Drop(L"Интервал очистки",L"По времени работы экрана",std::to_wstring(oled::interval)+L" ч",HM_OLED);
+    Toggle(L"Ctrl + Alt + O для ручной очистки",L"Открыть подтверждение даже во время игры",oled::shortcut,oled::Shortcut);
     Toggle(L"Автоочистка при отсутствии", L"2 мин без ввода + 20 с на отмену",oled::automatic,oled::Auto);
     Toggle(L"Перенести окна на время очистки", L"Возвращать только окна с ASUS",oled::moving,oled::Transfer);
     Btn(L"Проверить перенос",L"На 10 секунд без очистки",L"Проверить",oled::Preview);
@@ -2879,9 +2880,9 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
-    Btn(L"История изменений",L"Версии 3.3–3.10",L"Открыть",maintenance::Changes);
+    Btn(L"История изменений",L"Версии 3.3–3.11",L"Открыть",maintenance::Changes);
     Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
-    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.9…",maintenance::Rollback);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.10…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;
@@ -3058,6 +3059,11 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     if (msgTaskbarCreated && m == msgTaskbarCreated) { AddTray(); return 0; }
     switch (m) {
     case WM_HOTKEY:
+        if(wp==oled::shortcutId){
+            if(oled::shortcut&&!oled::warning&&!oled::finish&&!oled::requested)
+                HandleCmd(h,oled::Start);
+            return 0;
+        }
         if(!maintenance::shortcuts||oled::busy||oled::warning)return 0;
         if(wp==400)HubShow();
         if(wp==401&&!cur&&!ShouldDefer()&&dueAction!=ACT_DONE)HandleCmd(h,M_NOW);
@@ -3206,6 +3212,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_DESTROY:
+        oled::setShortcut(false,false);
         if(maintenance::shortcuts)maintenance::disableKeys();
         protection::reset();BlackEnd();oled::save();oled::restore();if(oled::power)UnregisterPowerSettingNotification(oled::power);
         ApplyKelvin(6500);              // вернуть обычные цвета

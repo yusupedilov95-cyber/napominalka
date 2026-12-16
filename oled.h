@@ -45,7 +45,7 @@ static void releaseTarget(Target *t){
     if(t->panel.hPhysicalMonitor)DestroyPhysicalMonitor(t->panel.hPhysicalMonitor);
 }
 
-enum { Auto=1899, Toggle=1900, Start, Later, Done, Transfer, Preview, Restore, Interval, Last=Interval+3 };
+enum { Auto=1899, Toggle=1900, Start, Later, Done, Transfer, Preview, Restore, Interval, Shortcut=Interval+4, Last=Shortcut };
 static const DWORD hours[]={2,4,8,12};
 static bool automatic=false, enabled=false, moving=true, lit=true, busy=false, preview=false;
 static DWORD elapsed=0, interval=8;
@@ -74,7 +74,7 @@ static BOOL CALLBACK locate(HMONITOR h,HDC,LPRECT,LPARAM data){
         ++targets;
         DISPLAYCONFIG_TARGET_DEVICE_NAME dst={};
         dst.header={DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,sizeof(dst),paths[i].targetInfo.adapterId,paths[i].targetInfo.id};
-        if(DisplayConfigGetDeviceInfo(&dst.header)==ERROR_SUCCESS && !_wcsicmp(dst.monitorFriendlyDeviceName,L"XG27AQDPG")
+        if(DisplayConfigGetDeviceInfo(&dst.header)==ERROR_SUCCESS && (!_wcsicmp(dst.monitorFriendlyDeviceName,L"XG27AQDPG")||!_wcsicmp(dst.monitorFriendlyDeviceName,model))
            && paths[i].targetInfo.outputTechnology==DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL) hit=true;
     }
     hit=hit && targets==1;
@@ -95,8 +95,23 @@ static void save(){
     SetCfg(L"OledSeconds",elapsed);SetCfg(L"OledLater",(DWORD)snooze);
     SetCfg(L"OledRequested",(DWORD)requested);
 }
+static bool shortcut=false;
+static constexpr int shortcutId=404;
+static void setShortcut(bool enable,bool interactive){
+    if(enable==shortcut)return;
+    if(enable){
+        if(!RegisterHotKey(hMain,shortcutId,MOD_NOREPEAT|MOD_CONTROL|MOD_ALT,'O')){
+            if(interactive)MessageBoxW(hMain,L"Не удалось назначить Ctrl + Alt + O. Возможно, сочетание уже занято.",caption,MB_ICONWARNING|MB_TOPMOST);
+            else Log(L"OLED: не удалось назначить Ctrl + Alt + O");
+            return;
+        }
+    }else UnregisterHotKey(hMain,shortcutId);
+    shortcut=enable;
+    if(interactive)SetCfg(L"OledShortcut",shortcut);
+}
 static void init(){
     if(testMode)return;
+    setShortcut(GetCfg(L"OledShortcut",0)!=0,false);
     enabled=GetCfg(L"OledEnabled",0)!=0;
     automatic=GetCfg(L"OledAuto",0)!=0;
     moving=GetCfg(L"OledMove",1)!=0;
@@ -198,6 +213,7 @@ static bool shift(Pair p){
 }
 // Manual blackout and pixel cleaning never own the same snapshot at once.
 static bool blackTransfer=false;
+static bool manualCycle=false; // only the confirmed cycle may restore during a game
 static bool restoreWindows(HMONITOR destination){
     if(!moved.empty()){
         if(!destination)return false;
@@ -212,10 +228,10 @@ static bool restoreWindows(HMONITOR destination){
 }
 static bool restore(){
     if(blackTransfer || (!moved.empty()&&!restoreWindows(screens().asus)))return false;
-    finish=0;preview=false;nextProbe=0;return true;
+    finish=0;preview=false;manualCycle=false;nextProbe=0;return true;
 }
 
-// Device access is limited to a background worker. No polling while playing.
+// Only a confirmed manual cycle may access the display during a game.
 constexpr UINT Prepare=WM_APP+31,Result=WM_APP+32;
 static ULONGLONG warning=0, quietUntil=0, lastNotice=0;
 static bool checkingReturn=false, autoJob=false, announcing=false;
@@ -318,8 +334,9 @@ static bool autoAllowed(){
     return eligible()&&automatic&&power&&stillIdle(inputStamp)&&!protectedDisplay()&&!occupied()&&!mediaForeground();
 }
 static bool prepare(WPARAM wp,LPARAM lp){
-    if(blackTransfer||!busy||testMode||!lit||occupied()||!connected)return false;
-    if(checkingReturn)return lp!=-1;
+    if(blackTransfer||!busy||testMode||!lit||!connected)return false;
+    if(checkingReturn)return lp!=-1&&(manualCycle||!occupied());
+    // autoAllowed rechecks game and media state before both read and write.
     if(requested||finish||(autoJob&&!autoAllowed()))return false;
     if(lp!=-1)return true;
     Pair p=screens();
@@ -332,7 +349,7 @@ static void result(Outcome r,Job job){
     busy=false;checkingReturn=false;
     ULONGLONG now=GetTickCount64();
     if(job==Return){
-        if(r==Back&&!occupied()&&restore()){
+        if(r==Back&&(manualCycle||!occupied())&&restore()){
             Log(L"OLED: монитор отвечает после ожидания, окна возвращены");
             lastNotice=0;
         }else nextProbe=now+60000;
@@ -347,18 +364,21 @@ static void result(Outcome r,Job job){
         return;
     }
     if(r==Sent||r==Uncertain){
-        finish=now+390000;requested=time(NULL);save();
+        manualCycle=job==Manual;finish=now+390000;requested=time(NULL);save();
         Log(r==Sent?L"OLED: отправлена команда очистки":L"OLED: ответ не получен, команду не повторяем");
     }else{
         if(!restore()){preview=true;finish=now+10000;}
         quietUntil=now+120000;
         if(r==Invalid)later();
         Log(L"OLED: проверка не пройдена, команда не отправлена");
-        if(job==Manual)note(L"Команда не отправлена. Проверьте модель, DisplayPort и настройки OLED. Закройте игру и DisplayWidget Center.");
+        if(job==Manual)note(r==Invalid?
+            L"ASUS обнаружен, но не прошёл проверку DDC/CI. Команда не отправлена. Проверьте вход DisplayPort и DDC/CI в меню монитора. Если открыт DisplayWidget Center, закройте его.":
+            L"Запуск отменён до отправки команды. Проверьте, что дисплей включён, конфигурация экранов не менялась и обновление завершено.");
     }
 }
 static void command(int c){
     if(testMode||busy||announcing)return;
+    if(c==Shortcut){setShortcut(!shortcut,true);return;}
     if(blackTransfer && (c==Preview||c==Start)){
         note(L"Сначала сверните чёрный экран, чтобы вернуть окна.");return;
     }
@@ -375,7 +395,7 @@ static void command(int c){
             }
             SetCfg(L"OledAuto",automatic);
         }
-        if(c>=Interval&&c<=Last){interval=hours[c-Interval];SetCfg(L"OledHours",interval);}
+        if(c>=Interval&&c<Shortcut){interval=hours[c-Interval];SetCfg(L"OledHours",interval);}
         if(c==Later)later();
         if(c==Done){
             int answer=MessageBoxW(nullptr,requested?
@@ -392,9 +412,12 @@ static void command(int c){
             else note(L"Для проверки подключите XG27AQDPG через DisplayPort и второй экран в режиме расширения.");
         }
         if(c==Start&&!requested){
-            refresh();
-            if(!connected||occupied())note(L"Нужен XG27AQDPG через DisplayPort. Закройте игру или полноэкранное приложение.");
-            else if(ask(L"Запустить очистку пикселей ASUS XG27AQDPG?\n\nЭкран погаснет примерно на 6 минут. Не отключайте питание. Команда проверена на одном экземпляре этой модели.")){
+            Pair p=screens();connected=p.asus!=nullptr;
+            if(p.matches>1)note(L"Обнаружено несколько XG27AQDPG. Для очистки оставьте активным только один монитор этой модели.");
+            else if(!connected)note(L"Windows не обнаружила отдельный XG27AQDPG через DisplayPort. Проверьте подключение и вход монитора. При двух экранах выберите «Расширить» в Win + P.");
+            else if(!lit)note(L"Windows сообщает, что экран выключен. Включите дисплей и повторите запуск.");
+            else if(updBusy)note(L"Дождитесь окончания проверки или установки обновления.");
+            else if(ask(L"Запустить очистку пикселей ASUS XG27AQDPG?\n\nЭкран погаснет примерно на 6 минут. Игра продолжится. Полноэкранное окно может остаться на погасшем мониторе.\n\nНе отключайте питание. Команда проверена на одном экземпляре этой модели.")){
                 launch(Manual);
             }else later();
         }
@@ -415,7 +438,9 @@ static void tick(bool ready,bool away){
     if(finish){
         if(now<finish||now<nextProbe)return;
         if(preview){if(!restore())nextProbe=now+10000;}
-        else if(ready&&lit&&!occupied()){refresh();nextProbe=now+60000;if(connected)launch(Return);}
+        else if(lit&&(manualCycle||(ready&&!occupied()))){
+            refresh();nextProbe=now+60000;if(connected)launch(Return);
+        }
         return;
     }
     if(requested){
@@ -449,6 +474,7 @@ static HMENU menu(){
     if(finish){AppendMenuW(m,MF_STRING,Restore,L"Вернуть окна сейчас");return m;}
     if(requested)AppendMenuW(m,MF_STRING,Done,L"Подтвердить результат…");
     else AppendMenuW(m,MF_STRING,Start,L"Начать очистку…");
+    AppendMenuW(m,MF_STRING|(shortcut?MF_CHECKED:0),Shortcut,L"Ctrl + Alt + O для ручной очистки");
     AppendMenuW(m,MF_STRING|(enabled?MF_CHECKED:0),Toggle,L"Напоминать об очистке");
     HMENU choices=CreatePopupMenu();
     for(int i=0;i<4;i++)AppendMenuW(choices,MF_STRING|(interval==hours[i]?MF_CHECKED:0),Interval+i,(std::to_wstring(hours[i])+L" ч").c_str());
