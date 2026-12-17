@@ -93,7 +93,7 @@ static Popup *cur = nullptr;
 static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // напоминание ждёт, пока закроют полноэкранное приложение
-#define APP_VERSION L"3.12"
+#define APP_VERSION L"3.13"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -1119,13 +1119,13 @@ static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); r
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
     bool ok=false;
-    if(maintenance::rollback&&maintenance::version311(maintenance::previous()))
+    if(maintenance::rollback&&maintenance::version312(maintenance::previous()))
         ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
     else {
         DeleteUrlCacheEntryW(updUrl.c_str());
         ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
     }
-    if(maintenance::rollback&&ok&&!maintenance::version311(dst)){DeleteFileW(dst.c_str());ok=false;}
+    if(maintenance::rollback&&ok&&!maintenance::version312(dst)){DeleteFileW(dst.c_str());ok=false;}
     if (ok) {                                       // проверка: это exe и он не обрезан
         HANDLE f = CreateFileW(dst.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         char mz[2] = {}; DWORD n = 0; LARGE_INTEGER sz = {};
@@ -1271,7 +1271,7 @@ static void ShowPopup(Kind kind) {
         break; }
     case P_NEWS:
         p->title=L"Что нового в версии " APP_VERSION;
-        p->text=L"После штатной очистки OLED окна возвращаются и отсчёт начинается автоматически. Проверить результат вручную нужно только при неопределённом исходе.";
+        p->text=L"После клика по луне программа проверяет, перешли ли окна на второй монитор, и повторяет перенос для оставшихся окон.";
         p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
         p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
     case P_OLED:
@@ -1524,7 +1524,60 @@ static BOOL CALLBACK BlackMonitor(HMONITOR monitor,HDC,LPRECT,LPARAM data){
     if(monitor!=p.asus)p.other=monitor;
     return TRUE;
 }
+// Bound verification to the original snapshot and this particular blackout.
+static UINT_PTR blackCheckId=0,blackSerial=100;
+static HMONITOR blackTarget=nullptr;
+static unsigned blackPass=0;
+static void BlackCancelCheck(){
+    if(blackCheckId&&hBlack)KillTimer(hBlack,blackCheckId);
+    blackCheckId=0;blackTarget=nullptr;blackPass=0;
+}
+static void BlackVerify(HWND h,UINT_PTR id){
+    if(!id||id!=blackCheckId||h!=hBlack)return;
+    KillTimer(h,id);blackCheckId=0;
+    if(!blackManual||blackBoth||blackAuto||!oled::blackTransfer||IsIconic(h)||
+       !IsWindowVisible(h)||BlackPrimary()!=oled::source)return;
+    RECT dest=oled::workspace(blackTarget);
+    if(IsRectEmpty(&dest))return;
+    unsigned pending=0;
+    for(const auto &s:oled::moved){
+        if(!oled::alive(s)||!IsWindowVisible(s.w))continue;
+        HMONITOR current=MonitorFromWindow(s.w,MONITOR_DEFAULTTONULL);
+        if(current==blackTarget){
+            if(blackPass&&s.placement.showCmd==SW_SHOWMAXIMIZED&&!IsZoomed(s.w)&&!IsIconic(s.w))
+                ShowWindowAsync(s.w,SW_SHOWMAXIMIZED);
+            continue;
+        }
+        if(current!=oled::source)continue;
+        ++pending;
+        if(blackPass>=2)continue;
+        if(IsIconic(s.w)){
+            if(s.placement.showCmd==SW_SHOWMINIMIZED)oled::place(s,dest,false);
+            continue;
+        }
+        if(!blackPass){
+            if(IsZoomed(s.w)){
+                WINDOWPLACEMENT normal=s.placement;
+                normal.rcNormalPosition=oled::fit(normal.rcNormalPosition,oled::original,dest);
+                normal.showCmd=SW_SHOWNOACTIVATE;normal.flags=WPF_ASYNCWINDOWPLACEMENT;
+                normal.ptMaxPosition={-1,-1};normal.ptMinPosition={-1,-1};
+                SetWindowPlacement(s.w,&normal);
+            }else oled::place(s,dest,false);
+        }else{
+            // SetWindowPos uses screen coordinates, unlike WINDOWPLACEMENT.
+            MONITORINFO mi={sizeof(mi)};
+            if(!GetMonitorInfoW(blackTarget,&mi))continue;
+            RECT r=oled::fit(s.placement.rcNormalPosition,oled::original,mi.rcWork);
+            SetWindowPos(s.w,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,
+                SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS);
+        }
+    }
+    if(!pending)return;
+    if(++blackPass<=2)blackCheckId=SetTimer(h,++blackSerial,blackPass==1?300:500,nullptr);
+    else Log(L"Чёрный экран: осталось окон на основном мониторе — "+std::to_wstring(pending));
+}
 static void BlackEnd(){
+    BlackCancelCheck();
     blackManual=false;
     if(blackBoth){
         blackBoth=false;
@@ -1563,6 +1616,10 @@ static void BlackOpen(HWND h){
     pair.asus=BlackPrimary();
     if(!EnumDisplayMonitors(NULL,NULL,BlackMonitor,(LPARAM)&pair)||pair.count!=2||!pair.other)return;
     oled::blackTransfer=oled::shift(pair);
+    if(oled::blackTransfer&&!oled::moved.empty()){
+        BlackCancelCheck();blackTarget=pair.other;
+        blackCheckId=SetTimer(h,++blackSerial,220,nullptr);
+    }
     if(oled::blackTransfer)SetWindowPos(h,HWND_TOP,0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE);
 }
 static LRESULT CALLBACK BlackProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
@@ -1571,7 +1628,9 @@ static LRESULT CALLBACK BlackProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); FillRect(dc, &ps.rcPaint, (HBRUSH)GetStockObject(BLACK_BRUSH)); EndPaint(h, &ps); return 0; }
     case WM_SETCURSOR: if (LOWORD(lp) == HTCLIENT) { SetCursor(NULL); return TRUE; } break;   // курсор не светится
     case WM_BLACK_OPEN: BlackOpen(h); return 0;
+    case WM_TIMER: BlackVerify(h,wp);return 0;
     case WM_DISPLAYCHANGE:
+        BlackCancelCheck();
         if(blackBoth&&!IsIconic(h))BlackCover(h);
         break;
     case WM_SYSCOMMAND:
@@ -2325,9 +2384,9 @@ static void HandleCmd(HWND h, int c) {
         else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
         else if(c==Rollback){
             if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
-            if(MessageBoxW(h,L"Установить версию 3.11 и перезапустить программу? Настройки останутся в реестре. После очистки снова потребуется подтверждать результат.",L"Возврат к 3.11",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(MessageBoxW(h,L"Установить версию 3.12 и перезапустить программу? Настройки останутся в реестре. Проверка переноса окон будет недоступна.",L"Возврат к 3.12",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
             if(updBusy||oled::finish||oled::busy)return;
-            rollback=true;updPopupPending=false;updVersion=L"3.11";updUrl=UPDATE_RAW L"release/Napominalka-3.11.exe";UpdStartDownload();
+            rollback=true;updPopupPending=false;updVersion=L"3.12";updUrl=UPDATE_RAW L"release/Napominalka-3.12.exe";UpdStartDownload();
             if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
         }
         return;
@@ -2880,9 +2939,9 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
-    Btn(L"История изменений",L"Версии 3.3–3.12",L"Открыть",maintenance::Changes);
+    Btn(L"История изменений",L"Версии 3.3–3.13",L"Открыть",maintenance::Changes);
     Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
-    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.11…",maintenance::Rollback);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.12…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;

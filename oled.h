@@ -152,11 +152,15 @@ static const wchar_t *marker=L"StandReminder.OledMove.3.5";
 static HANDLE token=nullptr;
 static RECT original={};
 static HMONITOR source;
+static unsigned skipped=0;
 static BOOL CALLBACK collect(HWND w,LPARAM){
-    if(!IsWindowVisible(w)||w==GetShellWindow()||GetWindow(w,GW_OWNER)||
+    if(!IsWindowVisible(w)||w==GetShellWindow()||
        MonitorFromWindow(w,MONITOR_DEFAULTTONULL)!=source)return TRUE;
     auto style=GetWindowLongPtrW(w,GWL_STYLE),ex=GetWindowLongPtrW(w,GWL_EXSTYLE);
     if((style&WS_CHILD)||(ex&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE)))return TRUE;
+    // Some standalone app windows have an invisible owner. Exclude transient popups.
+    HWND owner=GetWindow(w,GW_OWNER);
+    if(owner&&!(ex&WS_EX_APPWINDOW)&&(IsWindowVisible(owner)||!(style&WS_SYSMENU)))return TRUE;
     wchar_t cls[128]={};GetClassNameW(w,cls,128);
     if(!wcscmp(cls,L"Progman")||!wcscmp(cls,L"WorkerW")||!wcsncmp(cls,L"Shell_",6)||
        !wcscmp(cls,L"StandPopup")||!wcscmp(cls,L"StandBlackScreen"))return TRUE;
@@ -165,6 +169,7 @@ static BOOL CALLBACK collect(HWND w,LPARAM){
     Saved s={};s.w=w;s.placement.length=sizeof(WINDOWPLACEMENT);
     GetWindowThreadProcessId(w,&s.pid);
     if(GetWindowPlacement(w,&s.placement)&&SetPropW(w,marker,token))moved.push_back(s);
+    else ++skipped;
     return TRUE;
 }
 static bool alive(const Saved &s){
@@ -207,8 +212,12 @@ static bool shift(Pair p){
     source=p.asus;original=workspace(source);RECT dest=workspace(p.other);
     if(IsRectEmpty(&original)||IsRectEmpty(&dest))return false;
     token=(HANDLE)(ULONG_PTR)(GetTickCount64()|1);
+    skipped=0;
     EnumWindows(collect,0);
-    for(const auto &s:moved)place(s,dest,false);
+    unsigned rejected=0;
+    for(const auto &s:moved)if(!place(s,dest,false))++rejected;
+    if(skipped||rejected)Log(L"Перенос: не удалось сохранить окон — "+std::to_wstring(skipped)+
+        L", Windows отклонила перемещение — "+std::to_wstring(rejected));
     Log(L"Перенос: сохранено окон — "+std::to_wstring(moved.size()));
     return true;
 }
