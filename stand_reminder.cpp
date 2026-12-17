@@ -93,7 +93,7 @@ static Popup *cur = nullptr;
 static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // напоминание ждёт, пока закроют полноэкранное приложение
-#define APP_VERSION L"3.13"
+#define APP_VERSION L"3.14"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -197,14 +197,13 @@ static void Icon(Graphics &g, RectF r, Color c1, Color c2, int glyph) {
 
 // ---------- полноэкранные игры и голос ----------
 // ---------- журнал событий (чтобы можно было проверить, приходило ли напоминание) ----------
-static wstring LogPath() {
+static wstring LogPath(bool oledOnly=false) {
     wchar_t b[MAX_PATH]; DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", b, MAX_PATH);
     wstring dir = (n && n < MAX_PATH) ? wstring(b) + L"\\Napominalka" : L".";
     CreateDirectoryW(dir.c_str(), NULL);
-    return dir + L"\\журнал.txt";
+    return dir + (oledOnly?L"\\OLED.txt":L"\\журнал.txt");
 }
-static void Log(const wstring &msg) {
-    static wstring path = LogPath();
+static void AppendLog(const wstring &path,const wstring &msg) {
     WIN32_FILE_ATTRIBUTE_DATA fa;
     if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) && fa.nFileSizeLow > 400000) {   // не разрастаться
         wstring old = path.substr(0, path.size() - 4) + L"_старый.txt";
@@ -219,6 +218,10 @@ static void Log(const wstring &msg) {
     if (f == INVALID_HANDLE_VALUE) return;
     LARGE_INTEGER sz; if (GetFileSizeEx(f, &sz) && sz.QuadPart == 0) { DWORD w; WriteFile(f, "\xEF\xBB\xBF", 3, &w, NULL); }   // чтобы Блокнот понял UTF-8
     DWORD w; WriteFile(f, u.data(), (DWORD)u.size(), &w, NULL); CloseHandle(f);
+}
+static void Log(const wstring &msg){
+    static const wstring path=LogPath();
+    AppendLog(path,msg);
 }
 static wstring ForegroundExe() {
     HWND fg = GetForegroundWindow(); DWORD pid = 0; if (fg) GetWindowThreadProcessId(fg, &pid);
@@ -1119,13 +1122,13 @@ static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); r
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
     bool ok=false;
-    if(maintenance::rollback&&maintenance::version312(maintenance::previous()))
+    if(maintenance::rollback&&maintenance::version313(maintenance::previous()))
         ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
     else {
         DeleteUrlCacheEntryW(updUrl.c_str());
         ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
     }
-    if(maintenance::rollback&&ok&&!maintenance::version312(dst)){DeleteFileW(dst.c_str());ok=false;}
+    if(maintenance::rollback&&ok&&!maintenance::version313(dst)){DeleteFileW(dst.c_str());ok=false;}
     if (ok) {                                       // проверка: это exe и он не обрезан
         HANDLE f = CreateFileW(dst.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         char mz[2] = {}; DWORD n = 0; LARGE_INTEGER sz = {};
@@ -1271,7 +1274,7 @@ static void ShowPopup(Kind kind) {
         break; }
     case P_NEWS:
         p->title=L"Что нового в версии " APP_VERSION;
-        p->text=L"После клика по луне программа проверяет, перешли ли окна на второй монитор, и повторяет перенос для оставшихся окон.";
+        p->text=L"В разделе «Уход за OLED» теперь видны остаток времени, причина паузы и последняя очистка. Там же можно открыть историю.";
         p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
         p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
     case P_OLED:
@@ -2384,9 +2387,9 @@ static void HandleCmd(HWND h, int c) {
         else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
         else if(c==Rollback){
             if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
-            if(MessageBoxW(h,L"Установить версию 3.12 и перезапустить программу? Настройки останутся в реестре. Проверка переноса окон будет недоступна.",L"Возврат к 3.12",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(MessageBoxW(h,L"Установить версию 3.13 и перезапустить программу? Настройки останутся в реестре. Подробный статус OLED будет недоступен.",L"Возврат к 3.13",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
             if(updBusy||oled::finish||oled::busy)return;
-            rollback=true;updPopupPending=false;updVersion=L"3.12";updUrl=UPDATE_RAW L"release/Napominalka-3.12.exe";UpdStartDownload();
+            rollback=true;updPopupPending=false;updVersion=L"3.13";updUrl=UPDATE_RAW L"release/Napominalka-3.13.exe";UpdStartDownload();
             if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
         }
         return;
@@ -2918,7 +2921,14 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Посмотреть, как будет", L"Экран станет тёплым на 10 секунд", L"Показать", M_N_PREVIEW);
     if (nightLimited) Btn(L"Windows ограничивает силу", L"Нужны права администратора и перезагрузка", L"Разрешить…", M_N_UNLOCK);
     y += S(10); HSection(c, x, y, w, L"Уход за OLED · ASUS XG27AQDPG"); y += S(30);
-    Toggle(L"Напоминать каждые "+std::to_wstring(oled::interval)+L" ч",oled::status(),oled::enabled,oled::Toggle);
+    HCard(c,RectF(x,y,w,S(oled::requested?112:90)));
+    HLabel(c,RectF(x+S(18),y+S(9),w-S(36),S(22)),oled::remaining(),S(15),H_TEXT,true);
+    HLabel(c,RectF(x+S(18),y+S(34),w-S(36),S(21)),oled::status(),S(13),H_TEXT);
+    HLabel(c,RectF(x+S(18),y+S(57),w-S(36),S(21)),oled::lastLine(),S(13),H_DIM);
+    if(oled::requested)HLabel(c,RectF(x+S(18),y+S(80),w-S(36),S(21)),oled::pendingLine(),S(13),H_DIM);
+    y+=S(oled::requested?120:98);
+    Btn(L"История очисток OLED",L"Запуски, результаты и ошибки",L"Открыть",oled::History);
+    Toggle(L"Напоминать каждые "+std::to_wstring(oled::interval)+L" ч",L"По времени работы экрана",oled::enabled,oled::Toggle);
     if(!oled::finish)Drop(L"Интервал очистки",L"По времени работы экрана",std::to_wstring(oled::interval)+L" ч",HM_OLED);
     Toggle(L"Ctrl + Alt + O для ручной очистки",L"Открыть подтверждение даже во время игры",oled::shortcut,oled::Shortcut);
     Toggle(L"Автоочистка при отсутствии", L"2 мин без ввода + 20 с на отмену",oled::automatic,oled::Auto);
@@ -2939,9 +2949,9 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
-    Btn(L"История изменений",L"Версии 3.3–3.13",L"Открыть",maintenance::Changes);
+    Btn(L"История изменений",L"Версии 3.3–3.14",L"Открыть",maintenance::Changes);
     Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
-    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.12…",maintenance::Rollback);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.13…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;
@@ -3138,7 +3148,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             if(IsEqualGUID(data->PowerSetting,oled::displayState)&&data->DataLength==sizeof(DWORD)){
                 oled::lit=data->Data[0]!=0;oled::previous=0;
             }
-        }else if(wp==PBT_APMSUSPEND){oled::sentOK=false;protection::reset();oled::save();oled::previous=0;}
+        }else if(wp==PBT_APMSUSPEND){oled::suspendCycle();protection::reset();oled::save();oled::previous=0;}
         else if(wp==PBT_APMRESUMEAUTOMATIC){oled::previous=0;oled::refresh();oled::quietUntil=GetTickCount64()+120000;}
         return TRUE;
     case WM_ENDSESSION: if(wp)oled::save();return 0;

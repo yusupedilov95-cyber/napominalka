@@ -45,7 +45,7 @@ static void releaseTarget(Target *t){
     if(t->panel.hPhysicalMonitor)DestroyPhysicalMonitor(t->panel.hPhysicalMonitor);
 }
 
-enum { Auto=1899, Toggle=1900, Start, Later, Done, Transfer, Preview, Restore, Interval, Shortcut=Interval+4, Last=Shortcut };
+enum { Auto=1899, Toggle=1900, Start, Later, Done, Transfer, Preview, Restore, Interval, Shortcut=Interval+4, History, Last=History };
 static const DWORD hours[]={2,4,8,12};
 static bool automatic=false, enabled=false, moving=true, lit=true, busy=false, preview=false;
 static DWORD elapsed=0, interval=8;
@@ -88,11 +88,43 @@ static Pair screens(){
     if(p.count!=2)p.other=nullptr;
     return p;
 }
+enum Reason : DWORD { Unknown, Waiting, LostReply, SleepInterrupted, Restarted, NoReturn, Disconnected };
+static Reason reason=Unknown;
+static DWORD lastKind=0; // 0 legacy, 1 user mark, 2 estimated return
+static time_t lastCycle=0;
+static const wchar_t *delivery=L"";
+static void record(const wstring &event){
+    Log(L"OLED: "+event);
+    if(!testMode)AppendLog(LogPath(true),event);
+}
+static wstring stamp(time_t t){return DateStr(t)+L" в "+Clock(t);}
+static wstring pendingLine(){return requested?L"Запрос очистки — "+stamp(requested):L"";}
+static wstring remaining(){
+    DWORD total=interval*3600;
+    DWORD left=elapsed>=total?0:total-elapsed;
+    return L"До очистки ≈ "+HM(left+59)+L" из "+std::to_wstring(interval)+L" ч";
+}
+static wstring lastLine(){
+    if(!last)return L"Последняя очистка — нет данных";
+    return L"Последняя очистка — "+stamp(lastCycle?lastCycle:last)+
+        (lastKind==2?L" (оценка)":lastKind==1?L" (отмечена)":L" (по старой записи)");
+}
+static wstring pauseReason(){
+    switch(reason){
+    case LostReply:return L"Нет ответа на команду очистки";
+    case SleepInterrupted:return L"ПК перешёл в сон во время очистки";
+    case Restarted:return L"Перезапуск до проверки результата";
+    case NoReturn:return L"Три проверки возврата не прошли";
+    case Disconnected:return L"ASUS недоступен после очистки";
+    default:return L"Не подтверждена предыдущая очистка";
+    }
+}
 static bool connected=false;
 static void refresh(){connected=screens().asus!=nullptr;}
 static void save(){
     if(testMode)return;
     SetCfg(L"OledSeconds",elapsed);SetCfg(L"OledLater",(DWORD)snooze);
+    SetCfg(L"OledReason",requested?DWORD(reason):0);
     SetCfg(L"OledRequested",(DWORD)requested);
 }
 static bool shortcut=false;
@@ -118,32 +150,58 @@ static void init(){
     for(auto n:hours)if(GetCfg(L"OledHours",8)==n)interval=n;
     elapsed=GetCfg(L"OledSeconds",0);snooze=GetCfg(L"OledLater",0);
     last=GetCfg(L"OledConfirmed",0);requested=GetCfg(L"OledRequested",0);
+    lastCycle=GetCfg(L"OledLastCycle",0);
+    lastKind=GetCfg(L"OledLastKind",0);
+    if(GetCfg(L"OledLastReset",0)!=last){lastCycle=0;lastKind=0;}
+    if(requested){
+        DWORD r=GetCfg(L"OledReason",0);
+        reason=r<=Disconnected?Reason(r):Unknown;
+        if(reason==Waiting){
+            reason=Restarted;save();
+            record(pauseReason()+L". "+pendingLine());
+        }
+    }
+    if((last||requested)&&GetFileAttributesW(LogPath(true).c_str())==INVALID_FILE_ATTRIBUTES){
+        if(last)AppendLog(LogPath(true),L"На момент обновления. "+lastLine());
+        if(requested)AppendLog(LogPath(true),L"На момент обновления. "+pendingLine()+L". "+pauseReason());
+    }
     power=RegisterPowerSettingNotification(hMain,&displayState,DEVICE_NOTIFY_WINDOW_HANDLE);
     refresh();
 }
 static wstring status(){
-    if(preview)return L"Проверка переноса окон";
-    if(finish)return L"Ожидание возврата экрана";
-    if(requested)return L"Подтвердите результат очистки";
-    if(busy)return L"Проверка монитора…";
-    if(!connected)return L"XG27AQDPG не обнаружен";
-    if(!enabled)return L"Напоминания выключены";
-    if(snooze>time(NULL))return L"Отложено до "+Clock(snooze);
-    if(elapsed>=interval*3600)return L"Пора очистить пиксели";
-    return L"До напоминания ≈ "+HM(interval*3600-elapsed+59);
+    if(preview)return L"Пауза — проверка переноса окон";
+    if(finish){
+        if(!lit)return L"Пауза — дисплей выключен во время проверки";
+        if(reason==LostReply||reason==SleepInterrupted)return L"Пауза — "+pauseReason();
+        ULONGLONG now=GetTickCount64();
+        if(now<finish)return L"Очистка · до проверки "+std::to_wstring((finish-now+999)/1000)+L" с";
+        if(!connected)return L"Пауза — ждём подключения ASUS";
+        return busy?L"Проверяем возврат экрана":L"Ожидание повторной проверки ASUS";
+    }
+    if(requested)return L"Пауза — "+pauseReason();
+    if(!enabled)return L"Пауза — напоминания выключены";
+    if(!connected)return L"Пауза — XG27AQDPG не обнаружен";
+    if(!lit)return L"Пауза — Windows выключила дисплей";
+    if(busy)return L"Проверка перед запуском";
+    if(snooze>time(NULL))return L"Напоминание отложено до "+Clock(snooze);
+    if(elapsed<interval*3600)return L"Идёт отсчёт времени работы экрана";
+    if(gameSession())return L"Срок наступил · запущена игра";
+    return *delivery?delivery:L"Срок наступил · пора очистить пиксели";
 }
 static void note(const wstring &s){MessageBoxW(NULL,s.c_str(),caption,MB_OK|MB_TOPMOST);}
 static bool ask(const wstring &s){
     return MessageBoxW(NULL,s.c_str(),caption,MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2|MB_TOPMOST)==IDYES;
 }
-static void later(){snooze=time(NULL)+1800;save();}
+static void later(){snooze=time(NULL)+1800;save();record(L"Напоминание отложено до "+stamp(snooze));}
 static void confirm(bool estimated=false){
-    last=time(NULL);requested=0;elapsed=0;snooze=0;previous=0;
+    last=time(NULL);lastCycle=requested?requested:last;
+    lastKind=estimated?2:1;
+    SetCfg(L"OledLastCycle",(DWORD)lastCycle);SetCfg(L"OledLastKind",lastKind);SetCfg(L"OledLastReset",(DWORD)last);
+    requested=0;reason=Unknown;elapsed=0;snooze=0;previous=0;delivery=L"";
     SetCfg(L"OledConfirmed",(DWORD)last);save();
-    Log(estimated?L"OLED: после ожидания ASUS отвечает, новый отсчёт по оценке программы":
-                  L"OLED: очистка подтверждена пользователем");
+    record((estimated?L"ASUS отвечает, очистка зачтена по оценке. ":L"Очистка отмечена пользователем. ")+
+           lastLine()+L". Новый интервал — "+std::to_wstring(interval)+L" ч");
 }
-
 // Track only windows originally on ASUS. A window property disappears on destruction,
 // so a recycled HWND cannot accidentally receive another application's placement.
 struct Saved { HWND w; DWORD pid; WINDOWPLACEMENT placement; };
@@ -225,6 +283,14 @@ static bool shift(Pair p){
 static bool blackTransfer=false;
 // Never infer success from a pending registry entry (restart, older version or lost reply).
 static bool sentOK=false, deferredRestore=false;
+static void suspendCycle(){
+    if(sentOK&&requested){
+        reason=SleepInterrupted;
+        record(pauseReason()+L". "+pendingLine());
+    }
+    sentOK=false;
+}
+
 static unsigned returnFailures=0;
 static bool restoreWindows(HMONITOR destination){
     if(!moved.empty()){
@@ -359,13 +425,18 @@ static bool prepare(WPARAM wp,LPARAM lp){
 }
 static void probeFailed(ULONGLONG now){
     nextProbe=now+60000;
-    if(++returnFailures<3)return;
+    if(++returnFailures<3){
+        record(connected?L"Проверка возврата не прошла, повтор через минуту":L"ASUS недоступен, повтор проверки через минуту");
+        return;
+    }
+    if(reason==Waiting)reason=connected?NoReturn:Disconnected;
+    save();
     // End the wait without erasing the pending request. Do not block other reminders.
     if(!restore()){
         deferredRestore=true;finish=0;sentOK=false;
     }
     lastNotice=0;
-    Log(L"OLED: не удалось проверить возврат экрана. Проверьте результат в меню ASUS");
+    record(pauseReason()+L". Проверьте счётчик ASUS. "+pendingLine());
 }
 static void result(Outcome r,Job job){
     busy=false;checkingReturn=false;
@@ -376,7 +447,7 @@ static void result(Outcome r,Job job){
         if(r==Back&&lit&&connected&&restore()){
             lastNotice=0;
             if(accepted)confirm(true);
-            else Log(L"OLED: монитор отвечает, но отправка не подтверждена. Нужна проверка результата");
+            else {save();record(pauseReason()+L". Требуется проверка результата");}
         }else probeFailed(now);
         return;
     }
@@ -389,19 +460,33 @@ static void result(Outcome r,Job job){
         return;
     }
     if(r==Sent||r==Uncertain){
-        sentOK=r==Sent;returnFailures=0;nextProbe=0;finish=now+390000;requested=time(NULL);save();
-        Log(r==Sent?L"OLED: отправлена команда очистки":L"OLED: ответ не получен, команду не повторяем");
+        sentOK=r==Sent;returnFailures=0;nextProbe=0;finish=now+390000;requested=time(NULL);reason=sentOK?Waiting:LostReply;save();
+        record(wstring(job==Manual?L"Ручная очистка. ":L"Автоочистка. ")+
+               (sentOK?L"Команда отправлена":L"Нет ответа на команду, повтор заблокирован"));
     }else{
         if(!restore()){preview=true;finish=now+10000;}
         quietUntil=now+120000;
         if(r==Invalid)later();
-        Log(L"OLED: проверка не пройдена, команда не отправлена");
+        record(wstring(job==Manual?L"Ручной запуск. ":L"Автозапуск. ")+
+               (r==Invalid?L"Проверка DDC/CI не пройдена":L"Условия изменились до отправки")+L". Команда не отправлена");
         if(job==Manual)note(r==Invalid?
             L"ASUS обнаружен, но не прошёл проверку DDC/CI. Команда не отправлена. Проверьте вход DisplayPort и DDC/CI в меню монитора. Если открыт DisplayWidget Center, закройте его.":
             L"Запуск отменён до отправки команды. Проверьте, что дисплей включён, конфигурация экранов не менялась и обновление завершено.");
     }
 }
+static void blockedStart(const wstring &message){
+    record(L"Ручная очистка не запущена. "+message);note(message);
+}
 static void command(int c){
+    if(c==History){
+        wstring path=LogPath(true);
+        if(GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES){
+            note(L"История пока пуста. Новые события сохраняются с версии 3.14. Более ранние записи могут быть в общем журнале.");return;
+        }
+        if((INT_PTR)ShellExecuteW(hMain,L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL)<=32)
+            note(L"Откройте файл вручную\n"+path);
+        return;
+    }
     if(testMode||busy||announcing)return;
     if(c==Shortcut){setShortcut(!shortcut,true);return;}
     if(deferredRestore&&(c==Preview||c==Start)&&!restore()){
@@ -433,7 +518,7 @@ static void command(int c){
                 L"Отметить выполненную очистку и начать отсчёт заново?",caption,
                 (requested?MB_YESNOCANCEL|MB_DEFBUTTON3:MB_YESNO|MB_DEFBUTTON2)|MB_TOPMOST|MB_ICONQUESTION);
             if(answer==IDYES)confirm();
-            else if(requested&&answer==IDNO){requested=0;later();automatic=false;SetCfg(L"OledAuto",0);}
+            else if(requested&&answer==IDNO){record(L"Очистка отклонена пользователем, автоочистка отключена. "+pendingLine());reason=Unknown;requested=0;later();automatic=false;SetCfg(L"OledAuto",0);}
             else if(requested)lastNotice=GetTickCount64();
         }
         if(c==Preview){
@@ -443,13 +528,13 @@ static void command(int c){
         }
         if(c==Start&&!requested){
             Pair p=screens();connected=p.asus!=nullptr;
-            if(p.matches>1)note(L"Обнаружено несколько XG27AQDPG. Для очистки оставьте активным только один монитор этой модели.");
-            else if(!connected)note(L"Windows не обнаружила отдельный XG27AQDPG через DisplayPort. Проверьте подключение и вход монитора. При двух экранах выберите «Расширить» в Win + P.");
-            else if(!lit)note(L"Windows сообщает, что экран выключен. Включите дисплей и повторите запуск.");
-            else if(updBusy)note(L"Дождитесь окончания проверки или установки обновления.");
+            if(p.matches>1)blockedStart(L"Обнаружено несколько XG27AQDPG. Для очистки оставьте активным только один монитор этой модели.");
+            else if(!connected)blockedStart(L"Windows не обнаружила отдельный XG27AQDPG через DisplayPort. Проверьте подключение и вход монитора. При двух экранах выберите «Расширить» в Win + P.");
+            else if(!lit)blockedStart(L"Windows сообщает, что экран выключен. Включите дисплей и повторите запуск.");
+            else if(updBusy)blockedStart(L"Дождитесь окончания проверки или установки обновления.");
             else if(ask(L"Запустить очистку пикселей ASUS XG27AQDPG?\n\nЭкран погаснет примерно на 6 минут. Игра продолжится. Полноэкранное окно может остаться на погасшем мониторе.\n\nНе отключайте питание. Команда проверена на одном экземпляре этой модели.")){
                 launch(Manual);
-            }else later();
+            }else {record(L"Ручной запуск отменён");later();}
         }
     }
     warning=0;announcing=false;
@@ -469,6 +554,7 @@ static void tick(bool ready,bool away){
         static DWORD ms=0;ms+=(DWORD)delta;
         if(ms>=1000){DWORD before=elapsed;elapsed+=ms/1000;ms%=1000;if(elapsed/60!=before/60)save();}
     }
+    if(blackTransfer)delivery=L"Ждём возврата окон с чёрного экрана";
     if(busy||announcing||blackTransfer)return;
     if(finish){
         if(now<finish||now<nextProbe)return;
@@ -489,6 +575,7 @@ static void tick(bool ready,bool away){
         return;
     }
     if(warning){
+        delivery=L"Предупреждение об автоочистке";
         if(!ready||!autoAllowed()||!cur||cur->kind!=P_OLED||now>warning+3000){
             warning=0;quietUntil=now+120000;
             if(cur&&cur->kind==P_OLED)DismissAnimated();
@@ -497,19 +584,34 @@ static void tick(bool ready,bool away){
         }
         return;
     }
-    if(deferredRestore||!eligible()||!ready||updBusy||now<quietUntil||occupied()||protectedDisplay())return;
+    delivery=L"";
+    if(elapsed<interval*3600)return;
+    if(deferredRestore){delivery=L"Ждём возврата окон";return;}
+    if(!eligible())return;
+    if(!ready||occupied()){delivery=L"Ждём выхода из игры или полного экрана";return;}
+    if(updBusy){delivery=L"Идёт проверка обновлений";return;}
+    if(now<quietUntil){delivery=L"Пауза перед повторной проверкой";return;}
+    if(protectedDisplay()){delivery=L"Windows удерживает экран включённым";return;}
     if(automatic&&power&&(!cur||cur->kind==P_OLED)){
         LASTINPUTINFO li={sizeof(li)};
         if(GetLastInputInfo(&li)&&GetTickCount()-li.dwTime>=120000&&!mediaForeground()){launch(CheckSound,li.dwTime);return;}
     }
+    if(cur)delivery=cur->kind==P_OLED?L"Открыто напоминание об очистке":L"Ждём закрытия другого уведомления";
+    else if(blackVisible())delivery=L"Включён чёрный экран";
+    else if(away)delivery=L"Напоминание ждёт возвращения к ПК";
+    else if(lastNotice&&now-lastNotice<1800000)delivery=L"Напоминание уже показано";
     if(!cur&&!away&&!blackVisible()&&(!lastNotice||now-lastNotice>=1800000)){
         lastNotice=now;ShowPopup(P_OLED);
     }
 }
 static HMENU menu(){
     HMENU m=CreatePopupMenu();
+    AppendMenuW(m,MF_GRAYED,0,remaining().c_str());
     AppendMenuW(m,MF_GRAYED,0,status().c_str());
-    if(last)AppendMenuW(m,MF_GRAYED,0,(L"Начало отсчёта "+DateStr(last)+L" в "+Clock(last)).c_str());
+    AppendMenuW(m,MF_GRAYED,0,lastLine().c_str());
+    if(requested)AppendMenuW(m,MF_GRAYED,0,pendingLine().c_str());
+    AppendMenuW(m,MF_STRING,History,L"История очисток OLED…");
+    AppendMenuW(m,MF_SEPARATOR,0,nullptr);
     if(finish){if(preview||!moved.empty())AppendMenuW(m,MF_STRING,Restore,L"Вернуть окна сейчас");return m;}
     if(requested)AppendMenuW(m,MF_STRING,Done,L"Подтвердить результат…");
     else AppendMenuW(m,MF_STRING,Start,L"Начать очистку…");
