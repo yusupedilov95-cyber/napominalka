@@ -185,7 +185,6 @@ static wstring status(){
     if(busy)return L"Проверка перед запуском";
     if(snooze>time(NULL))return L"Напоминание отложено до "+Clock(snooze);
     if(elapsed<interval*3600)return L"Идёт отсчёт времени работы экрана";
-    if(gameSession())return L"Срок наступил · запущена игра";
     return *delivery?delivery:L"Срок наступил · пора очистить пиксели";
 }
 static void note(const wstring &s){MessageBoxW(NULL,s.c_str(),caption,MB_OK|MB_TOPMOST);}
@@ -314,14 +313,17 @@ constexpr UINT Prepare=WM_APP+31,Result=WM_APP+32;
 static ULONGLONG warning=0, quietUntil=0, lastNotice=0;
 static bool checkingReturn=false, autoJob=false, announcing=false;
 static DWORD inputStamp=0;
-static bool mediaForeground(){
-    wstring exe=Lower(ForegroundExe());
+static bool mediaExe(const wstring &exe){
     for(auto app:{L"chrome.exe",L"msedge.exe",L"opera.exe",L"opera_gx.exe",L"firefox.exe",
                   L"browser.exe",L"brave.exe",L"vivaldi.exe",L"yandex.exe",L"vlc.exe",L"mpc-hc.exe",
                   L"mpc-hc64.exe",L"mpc-be64.exe",L"potplayermini64.exe",L"wmplayer.exe",
                   L"video.ui.exe",L"microsoft.media.player.exe",L"zoom.exe",L"ms-teams.exe"})
         if(exe==app)return true;
-    return exe==L"?";
+    return false;
+}
+static bool mediaForeground(){
+    wstring exe=Lower(ForegroundExe());
+    return exe==L"?"||mediaExe(exe);
 }
 static bool occupied(){return gameSession()||IsFullscreenApp();}
 static bool protectedDisplay(){
@@ -541,7 +543,43 @@ static void command(int c){
 }
 
 static bool blackVisible(){return hBlack&&IsWindowVisible(hBlack)&&!IsIconic(hBlack);}
-static void tick(bool ready,bool away){
+// Only the ordinary notice may bypass the guard for background games and video.
+static ULONGLONG outsideSince=0;
+static bool noticeBlocked(bool fullscreen){
+    static DWORD cachedPid=0;
+    static HWND cachedWindow=nullptr;
+    static wstring exe;
+    HWND fg=GetForegroundWindow();
+    DWORD pid=0;
+    if(!fg||!GetWindowThreadProcessId(fg,&pid)){outsideSince=0;return true;}
+    if(fg!=cachedWindow||pid!=cachedPid){
+        cachedWindow=fg;cachedPid=pid;
+        exe=Lower(ForegroundExe());
+        if(GetForegroundWindow()!=fg){cachedWindow=nullptr;outsideSince=0;return true;}
+    }
+    auto it=pidCache.find(pid);
+    bool game=gameName(exe.c_str())||(it!=pidCache.end()&&knownGames.count(it->second.path));
+    if(game||(fullscreen&&!mediaExe(exe))||(gameSession()&&exe==L"?")){
+        outsideSince=0;
+        return true;
+    }
+    return false;
+}
+static bool noticeReady(bool ready,bool blocked,ULONGLONG now){
+    // ShouldDefer also covers GSI matches and allows the Dota menu.
+    bool session=gameSession();
+    bool fullscreen=GsiActive()?IsFullscreenApp():blocked;
+    if(noticeBlocked(fullscreen)){
+        delivery=session?L"Срок наступил · игра на экране":L"Ждём выхода из полного экрана";
+        return false;
+    }
+    if(!session){outsideSince=0;return ready||fullscreen;}
+    if(!outsideSince)outsideSince=now;
+    if(now-outsideSince>=15000)return true;
+    delivery=L"Ждём 15 секунд вне игры";
+    return false;
+}
+static void tick(bool ready,bool away,bool blocked=false){
     if(testMode||(!enabled&&!finish&&!requested&&!deferredRestore))return;
     ULONGLONG now=GetTickCount64();
     if(deferredRestore&&now>=nextProbe&&!busy&&!blackTransfer){
@@ -585,16 +623,18 @@ static void tick(bool ready,bool away){
         return;
     }
     delivery=L"";
-    if(elapsed<interval*3600)return;
+    if(elapsed<interval*3600){outsideSince=0;return;}
     if(deferredRestore){delivery=L"Ждём возврата окон";return;}
     if(!eligible())return;
-    if(!ready||occupied()){delivery=L"Ждём выхода из игры или полного экрана";return;}
+    if(!noticeReady(ready,blocked,now)){
+        if(!*delivery)delivery=L"Пауза после полного экрана";
+        return;
+    }
     if(updBusy){delivery=L"Идёт проверка обновлений";return;}
     if(now<quietUntil){delivery=L"Пауза перед повторной проверкой";return;}
-    if(protectedDisplay()){delivery=L"Windows удерживает экран включённым";return;}
-    if(automatic&&power&&(!cur||cur->kind==P_OLED)){
+    if(automatic&&power&&ready&&!gameSession()&&(!cur||cur->kind==P_OLED)){
         LASTINPUTINFO li={sizeof(li)};
-        if(GetLastInputInfo(&li)&&GetTickCount()-li.dwTime>=120000&&!mediaForeground()){launch(CheckSound,li.dwTime);return;}
+        if(GetLastInputInfo(&li)&&GetTickCount()-li.dwTime>=120000&&!occupied()&&!mediaForeground()&&!protectedDisplay()){launch(CheckSound,li.dwTime);return;}
     }
     if(cur)delivery=cur->kind==P_OLED?L"Открыто напоминание об очистке":L"Ждём закрытия другого уведомления";
     else if(blackVisible())delivery=L"Включён чёрный экран";

@@ -93,7 +93,7 @@ static Popup *cur = nullptr;
 static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // напоминание ждёт, пока закроют полноэкранное приложение
-#define APP_VERSION L"3.14"
+#define APP_VERSION L"3.15"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -1122,13 +1122,13 @@ static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); r
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
     bool ok=false;
-    if(maintenance::rollback&&maintenance::version313(maintenance::previous()))
+    if(maintenance::rollback&&maintenance::version314(maintenance::previous()))
         ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
     else {
         DeleteUrlCacheEntryW(updUrl.c_str());
         ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
     }
-    if(maintenance::rollback&&ok&&!maintenance::version313(dst)){DeleteFileW(dst.c_str());ok=false;}
+    if(maintenance::rollback&&ok&&!maintenance::version314(dst)){DeleteFileW(dst.c_str());ok=false;}
     if (ok) {                                       // проверка: это exe и он не обрезан
         HANDLE f = CreateFileW(dst.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         char mz[2] = {}; DWORD n = 0; LARGE_INTEGER sz = {};
@@ -1274,7 +1274,7 @@ static void ShowPopup(Kind kind) {
         break; }
     case P_NEWS:
         p->title=L"Что нового в версии " APP_VERSION;
-        p->text=L"В разделе «Уход за OLED» теперь видны остаток времени, причина паузы и последняя очистка. Там же можно открыть историю.";
+        p->text=L"Через 15 секунд после сворачивания игры появится напоминание OLED, если пора чистить экран. Автоочистка во время игры заблокирована.";
         p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
         p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
     case P_OLED:
@@ -1430,8 +1430,10 @@ static LRESULT CALLBACK PopupProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 if(p->kind==P_NEWS)maintenance::news=true;else updPopupPending=true;
                 DismissAnimated();return 0;
             }
-            if (!p->closing && cur==p && p->kind==P_OLED && (ShouldDefer()||!gamesNow.empty()||DisplayRequired())) {
-                oled::lastNotice=0;DismissAnimated();return 0;
+            if (!p->closing && cur==p && p->kind==P_OLED &&
+                (oled::warning||oled::requested ? (ShouldDefer()||gameSession()||DisplayRequired())
+                                               : oled::noticeBlocked(IsFullscreenApp()))) {
+                DismissAnimated();return 0;
             }
             // Убираем уже показанное окно без повторной постановки в очередь.
             if (!p->closing && !p->dragging && cur == p && (p->kind == P_REMIND || p->kind == P_DONE) && ShouldDefer()) {
@@ -2387,9 +2389,9 @@ static void HandleCmd(HWND h, int c) {
         else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
         else if(c==Rollback){
             if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
-            if(MessageBoxW(h,L"Установить версию 3.13 и перезапустить программу? Настройки останутся в реестре. Подробный статус OLED будет недоступен.",L"Возврат к 3.13",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(MessageBoxW(h,L"Установить версию 3.14 и перезапустить программу? Настройки останутся в реестре. Напоминание OLED снова будет ждать закрытия игры.",L"Возврат к 3.14",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
             if(updBusy||oled::finish||oled::busy)return;
-            rollback=true;updPopupPending=false;updVersion=L"3.13";updUrl=UPDATE_RAW L"release/Napominalka-3.13.exe";UpdStartDownload();
+            rollback=true;updPopupPending=false;updVersion=L"3.14";updUrl=UPDATE_RAW L"release/Napominalka-3.14.exe";UpdStartDownload();
             if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
         }
         return;
@@ -2949,9 +2951,9 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
-    Btn(L"История изменений",L"Версии 3.3–3.14",L"Открыть",maintenance::Changes);
+    Btn(L"История изменений",L"Версии 3.3–3.15",L"Открыть",maintenance::Changes);
     Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
-    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.13…",maintenance::Rollback);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.14…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;
@@ -3235,7 +3237,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             const bool blocked = ShouldDefer();
             const bool ready = StandPopupReady(blocked, GetTickCount64());
             dispatch(ready);
-            oled::tick(ready&&!gamePause(),away);
+            oled::tick(ready,away,blocked);
             static bool deferLogged = false;
             if (pendingKind < 0) deferLogged = false;
             else if (!deferLogged && blocked) {
