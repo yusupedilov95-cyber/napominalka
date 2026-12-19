@@ -1,2 +1,2 @@
-3.16
-https://raw.githubusercontent.com/yusupedilov95-cyber/napominalka/main/release/Napominalka-3.16.exe
+3.17
+https://raw.githubusercontent.com/yusupedilov95-cyber/napominalka/main/release/Napominalka-3.17.exe

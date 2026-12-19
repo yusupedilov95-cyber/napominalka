@@ -291,12 +291,23 @@ static void suspendCycle(){
 }
 
 static unsigned returnFailures=0;
+// A different process may reject SetWindowPlacement even when SetWindowPos works.
+static bool blackReturnNormal(const Saved &s,HMONITOR destination,RECT to){
+    if(!blackTransfer||s.placement.showCmd!=SW_SHOWNORMAL||IsIconic(s.w)||IsZoomed(s.w)||!alive(s))return false;
+    MONITORINFO mi={sizeof(mi)};
+    if(!GetMonitorInfoW(destination,&mi))return false;
+    RECT r=s.placement.rcNormalPosition;
+    if(!EqualRect(&original,&to))r=fit(r,original,to);
+    OffsetRect(&r,mi.rcWork.left-to.left,mi.rcWork.top-to.top);
+    return SetWindowPos(s.w,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,
+        SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS)!=FALSE;
+}
 static bool restoreWindows(HMONITOR destination){
     if(!moved.empty()){
         if(!destination)return false;
         RECT to=workspace(destination);if(IsRectEmpty(&to))return false;
         for(const auto &s:moved)if(alive(s)){
-            if(!place(s,to,true))Log(L"Windows отклонила возврат окна");
+            if(!place(s,to,true)&&!blackReturnNormal(s,destination,to))Log(L"Windows отклонила возврат окна");
             RemovePropW(s.w,marker);
         }
         moved.clear();
