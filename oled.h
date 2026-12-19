@@ -203,14 +203,25 @@ static void confirm(bool estimated=false){
 }
 // Track only windows originally on ASUS. A window property disappears on destruction,
 // so a recycled HWND cannot accidentally receive another application's placement.
-struct Saved { HWND w; DWORD pid; WINDOWPLACEMENT placement; };
+struct Saved { HWND w; DWORD pid; WINDOWPLACEMENT placement; bool opera; };
 static std::vector<Saved> moved;
 static const wchar_t *marker=L"StandReminder.OledMove.3.5";
 static HANDLE token=nullptr;
 static RECT original={};
 static HMONITOR source;
 static unsigned skipped=0;
-static BOOL CALLBACK collect(HWND w,LPARAM){
+static bool operaProcess(DWORD pid){
+    HANDLE pr=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+    if(!pr)return false;
+    wchar_t path[1024];DWORD n=1024;
+    bool ok=QueryFullProcessImageNameW(pr,0,path,&n)!=FALSE;
+    CloseHandle(pr);
+    if(!ok)return false;
+    const wchar_t *exe=wcsrchr(path,L'\\');
+    exe=exe?exe+1:path;
+    return !_wcsicmp(exe,L"opera.exe")||!_wcsicmp(exe,L"opera_gx.exe");
+}
+static BOOL CALLBACK collect(HWND w,LPARAM manual){
     if(!IsWindowVisible(w)||w==GetShellWindow()||
        MonitorFromWindow(w,MONITOR_DEFAULTTONULL)!=source)return TRUE;
     auto style=GetWindowLongPtrW(w,GWL_STYLE),ex=GetWindowLongPtrW(w,GWL_EXSTYLE);
@@ -225,8 +236,12 @@ static BOOL CALLBACK collect(HWND w,LPARAM){
     if(SUCCEEDED(DwmGetWindowAttribute(w,DWMWA_CLOAKED,&cloaked,sizeof cloaked))&&cloaked)return TRUE;
     Saved s={};s.w=w;s.placement.length=sizeof(WINDOWPLACEMENT);
     GetWindowThreadProcessId(w,&s.pid);
+    s.opera=manual&&operaProcess(s.pid);
     if(GetWindowPlacement(w,&s.placement)&&SetPropW(w,marker,token))moved.push_back(s);
-    else ++skipped;
+    else {
+        DWORD err=GetLastError();++skipped;
+        if(s.opera)Log(L"Луна: Opera — нет доступа к окну, код "+std::to_wstring(err));
+    }
     return TRUE;
 }
 static bool alive(const Saved &s){
@@ -257,6 +272,19 @@ static bool place(const Saved &s,RECT to,bool back){
     }
     return SetWindowPlacement(s.w,&wp)!=FALSE;
 }
+// Chromium may re-maximize on the old monitor before asynchronous placement completes.
+// Keep the browser in a normal window sized to the destination until the cover closes.
+static bool operaWide(const Saved &s){
+    return s.opera&&s.placement.showCmd==SW_SHOWMAXIMIZED;
+}
+static bool operaMove(const Saved &s,HMONITOR destination){
+    MONITORINFO mi={sizeof(mi)};
+    if(!GetMonitorInfoW(destination,&mi)||IsRectEmpty(&mi.rcWork)||!alive(s))return false;
+    if(IsZoomed(s.w)||IsIconic(s.w))ShowWindowAsync(s.w,SW_SHOWNOACTIVATE);
+    RECT r=mi.rcWork;
+    return SetWindowPos(s.w,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,
+        SWP_NOZORDER|SWP_NOOWNERZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS)!=FALSE;
+}
 static RECT workspace(HMONITOR h){
     MONITORINFO mi={sizeof(mi)};
     if(!GetMonitorInfoW(h,&mi))return {};
@@ -264,15 +292,18 @@ static RECT workspace(HMONITOR h){
     return {mi.rcMonitor.left,mi.rcMonitor.top,mi.rcMonitor.left+mi.rcWork.right-mi.rcWork.left,
             mi.rcMonitor.top+mi.rcWork.bottom-mi.rcWork.top};
 }
-static bool shift(Pair p){
+static bool shift(Pair p,bool manual=false){
     if(!p.asus||!p.other||!moved.empty())return false;
     source=p.asus;original=workspace(source);RECT dest=workspace(p.other);
     if(IsRectEmpty(&original)||IsRectEmpty(&dest))return false;
     token=(HANDLE)(ULONG_PTR)(GetTickCount64()|1);
     skipped=0;
-    EnumWindows(collect,0);
+    EnumWindows(collect,manual);
     unsigned rejected=0;
-    for(const auto &s:moved)if(!place(s,dest,false))++rejected;
+    for(const auto &s:moved){
+        if(operaWide(s)&&operaMove(s,p.other))continue;
+        if(!place(s,dest,false))++rejected;
+    }
     if(skipped||rejected)Log(L"Перенос: не удалось сохранить окон — "+std::to_wstring(skipped)+
         L", Windows отклонила перемещение — "+std::to_wstring(rejected));
     Log(L"Перенос: сохранено окон — "+std::to_wstring(moved.size()));
@@ -293,14 +324,19 @@ static void suspendCycle(){
 static unsigned returnFailures=0;
 // A different process may reject SetWindowPlacement even when SetWindowPos works.
 static bool blackReturnNormal(const Saved &s,HMONITOR destination,RECT to){
-    if(!blackTransfer||s.placement.showCmd!=SW_SHOWNORMAL||IsIconic(s.w)||IsZoomed(s.w)||!alive(s))return false;
+    if(!blackTransfer||!alive(s))return false;
+    bool wide=operaWide(s);
+    if(!wide&&(s.placement.showCmd!=SW_SHOWNORMAL||IsIconic(s.w)||IsZoomed(s.w)))return false;
     MONITORINFO mi={sizeof(mi)};
     if(!GetMonitorInfoW(destination,&mi))return false;
     RECT r=s.placement.rcNormalPosition;
     if(!EqualRect(&original,&to))r=fit(r,original,to);
     OffsetRect(&r,mi.rcWork.left-to.left,mi.rcWork.top-to.top);
-    return SetWindowPos(s.w,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,
+    if(wide&&(IsZoomed(s.w)||IsIconic(s.w)))ShowWindowAsync(s.w,SW_SHOWNOACTIVATE);
+    bool ok=SetWindowPos(s.w,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,
         SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS)!=FALSE;
+    if(ok&&wide)ShowWindowAsync(s.w,SW_SHOWMAXIMIZED);
+    return ok;
 }
 static bool restoreWindows(HMONITOR destination){
     if(!moved.empty()){

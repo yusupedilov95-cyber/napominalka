@@ -93,7 +93,7 @@ static Popup *cur = nullptr;
 static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // напоминание ждёт, пока закроют полноэкранное приложение
-#define APP_VERSION L"3.17"
+#define APP_VERSION L"3.18"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -1122,13 +1122,13 @@ static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); r
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
     bool ok=false;
-    if(maintenance::rollback&&maintenance::version316(maintenance::previous()))
+    if(maintenance::rollback&&maintenance::version317(maintenance::previous()))
         ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
     else {
         DeleteUrlCacheEntryW(updUrl.c_str());
         ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
     }
-    if(maintenance::rollback&&ok&&!maintenance::version316(dst)){DeleteFileW(dst.c_str());ok=false;}
+    if(maintenance::rollback&&ok&&!maintenance::version317(dst)){DeleteFileW(dst.c_str());ok=false;}
     if (ok) {                                       // проверка: это exe и он не обрезан
         HANDLE f = CreateFileW(dst.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         char mz[2] = {}; DWORD n = 0; LARGE_INTEGER sz = {};
@@ -1274,7 +1274,7 @@ static void ShowPopup(Kind kind) {
         break; }
     case P_NEWS:
         p->title=L"Что нового в версии " APP_VERSION;
-        p->text=L"После клика по луне программа проверяет, не перекрыли ли другие окна перенесённое окно, и возвращает его на передний план.";
+        p->text=L"При клике по луне развёрнутая Opera занимает рабочую область второго экрана. Результат переноса можно посмотреть в журнале.";
         p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
         p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
     case P_OLED:
@@ -1542,14 +1542,17 @@ static void BlackCancelCheck(){
 static void BlackPickFront(){
     LASTINPUTINFO input={sizeof(input)};
     if(GetLastInputInfo(&input))blackInput=input.dwTime;
+    HWND wideOpera=nullptr;
     // WM_ACTIVATE can identify the previous app even after the taskbar took focus.
     // Fall back to the source stack saved before any moves.
     for(const auto &s:oled::moved){
         if(s.placement.showCmd==SW_SHOWMINIMIZED||!oled::alive(s)||
            (GetWindowLongPtrW(s.w,GWL_EXSTYLE)&WS_EX_TOPMOST))continue;
         if(!blackFront)blackFront=s.w;
-        if(s.w==blackPrevious){blackFront=s.w;break;}
+        if(oled::operaWide(s)&&!wideOpera)wideOpera=s.w;
+        if(s.w==blackPrevious)blackFront=s.w;
     }
+    if(wideOpera&&blackFront!=blackPrevious)blackFront=wideOpera;
 }
 struct BlackOverlap { HWND target; RECT bounds; bool covered; };
 static BOOL CALLBACK BlackAbove(HWND w,LPARAM data){
@@ -1593,6 +1596,19 @@ static void BlackRaiseFront(bool verify=false){
         return;
     }
 }
+static void BlackReportOpera(){
+    for(const auto &s:oled::moved)if(s.opera&&s.placement.showCmd!=SW_SHOWMINIMIZED){
+        if(!oled::alive(s)){Log(L"Луна: Opera — исходное окно недоступно");continue;}
+        RECT r={};GetWindowRect(s.w,&r);
+        BlackOverlap check={s.w,r,false};
+        EnumWindows(BlackAbove,(LPARAM)&check);
+        HMONITOR current=MonitorFromWindow(s.w,MONITOR_DEFAULTTONULL);
+        const wchar_t *state=!IsWindowVisible(s.w)?L"скрыта":IsIconic(s.w)?L"свёрнута":
+            current!=blackTarget?L"не на втором экране":check.covered?L"на втором, перекрыта":L"на втором, без перекрытия";
+        Log(wstring(L"Луна: Opera — ")+state+(s.w==blackFront?L", выбрана":L", не выбрана")+
+            L", размер "+std::to_wstring(r.right-r.left)+L"×"+std::to_wstring(r.bottom-r.top));
+    }
+}
 static void BlackVerify(HWND h,UINT_PTR id){
     if(!id||id!=blackCheckId||h!=hBlack)return;
     KillTimer(h,id);blackCheckId=0;
@@ -1604,6 +1620,13 @@ static void BlackVerify(HWND h,UINT_PTR id){
     for(const auto &s:oled::moved){
         if(!oled::alive(s)||!IsWindowVisible(s.w))continue;
         HMONITOR current=MonitorFromWindow(s.w,MONITOR_DEFAULTTONULL);
+        if(oled::operaWide(s)){
+            if(current!=blackTarget||IsIconic(s.w)){
+                ++pending;
+                if(blackPass<2&&!IsIconic(s.w))oled::operaMove(s,blackTarget);
+            }
+            continue;
+        }
         if(current==blackTarget){
             if(blackPass&&s.placement.showCmd==SW_SHOWMAXIMIZED&&!IsZoomed(s.w)&&!IsIconic(s.w))
                 ShowWindowAsync(s.w,SW_SHOWMAXIMIZED);
@@ -1634,6 +1657,7 @@ static void BlackVerify(HWND h,UINT_PTR id){
         }
     }
     BlackRaiseFront(true);
+    if(blackPass>=2||(!pending&&!blackFront))BlackReportOpera();
     if(!pending&&(!blackFront||blackPass>=2))return;
     if(++blackPass<=2)blackCheckId=SetTimer(h,++blackSerial,blackPass==1?300:500,nullptr);
     else Log(L"Чёрный экран: осталось окон на основном мониторе — "+std::to_wstring(pending));
@@ -1673,11 +1697,19 @@ static void BlackOpen(HWND h){
         SetWindowPos(h,HWND_TOPMOST,0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE);
         return;
     }
-    if(!GetCfg(L"BlackMove",1)||oled::busy||oled::finish||oled::warning||oled::blackTransfer)return;
+    if(!GetCfg(L"BlackMove",1)){Log(L"Луна: перенос выключен в настройках");return;}
+    if(oled::busy||oled::finish||oled::warning||oled::blackTransfer){Log(L"Луна: перенос занят");return;}
     oled::Pair pair;
     pair.asus=BlackPrimary();
     if(!EnumDisplayMonitors(NULL,NULL,BlackMonitor,(LPARAM)&pair)||pair.count!=2||!pair.other)return;
-    oled::blackTransfer=oled::shift(pair);
+    oled::blackTransfer=oled::shift(pair,true);
+    if(oled::blackTransfer){
+        unsigned active=0,minimized=0;
+        for(const auto &s:oled::moved)if(s.opera){
+            if(s.placement.showCmd==SW_SHOWMINIMIZED)++minimized;else ++active;
+        }
+        Log(L"Луна: Opera на основном — окон "+std::to_wstring(active)+L", свёрнуто "+std::to_wstring(minimized));
+    }
     if(oled::blackTransfer&&!oled::moved.empty()){
         BlackCancelCheck();blackTarget=pair.other;
         BlackPickFront();
@@ -2451,9 +2483,9 @@ static void HandleCmd(HWND h, int c) {
         else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
         else if(c==Rollback){
             if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
-            if(MessageBoxW(h,L"Установить версию 3.16 и перезапустить программу? Настройки останутся в реестре. Перенесённое окно может оказаться за другими окнами.",L"Возврат к 3.16",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(MessageBoxW(h,L"Установить версию 3.17 и перезапустить программу? Настройки останутся в реестре. Перенесённое окно может оказаться за другими окнами.",L"Возврат к 3.17",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
             if(updBusy||oled::finish||oled::busy)return;
-            rollback=true;updPopupPending=false;updVersion=L"3.16";updUrl=UPDATE_RAW L"release/Napominalka-3.16.exe";UpdStartDownload();
+            rollback=true;updPopupPending=false;updVersion=L"3.17";updUrl=UPDATE_RAW L"release/Napominalka-3.17.exe";UpdStartDownload();
             if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
         }
         return;
@@ -3013,9 +3045,9 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
-    Btn(L"История изменений",L"Версии 3.3–3.17",L"Открыть",maintenance::Changes);
+    Btn(L"История изменений",L"Версии 3.3–3.18",L"Открыть",maintenance::Changes);
     Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
-    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.16…",maintenance::Rollback);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.17…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;
