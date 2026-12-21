@@ -5,6 +5,7 @@ enum { Work=2000, Break, Snooze, Ignore, Keys, KeyList, Folder, Changes, Rollbac
 static bool shortcuts=false,rollback=false,news=false;
 static const UINT keys[]={'N','R','T','B'};
 static const wchar_t *history=
+    L"3.21\nСкрытие уведомлений в игре, приём данных Dota 2 без ожидания, защита очистки OLED при перезапуске, проверка обновлений и импорта, исправления статистики и дат.\n\n"
     L"3.20\nПовтор уведомления OLED через 10 минут, показ пропущенного напоминания при возвращении и повтор возврата окон после чёрного экрана.\n\n"
     L"3.19\nРучной чёрный экран оставляет распознанные игры на основном мониторе. Очистка OLED по кнопке без дополнительного вопроса. Повтор установки при временной блокировке файла.\n\n"
     L"3.18\nПеренос развёрнутого окна Opera на второй экран и диагностика в журнале событий.\n\n"
@@ -64,24 +65,34 @@ static void backup(){
     HANDLE t=CreateThread(NULL,0,backupProc,NULL,0,NULL);
     if(t)CloseHandle(t);else InterlockedExchange(&exporting,0);
 }
-static bool version319(const wstring &path){
-    const BYTE expected[]={0xa6,0x7c,0xf6,0x86,0xb5,0x72,0xef,0xda,0x5f,0x4b,0xf8,0x77,0xa8,0xbf,0x96,0x46,0x4b,0x06,0x0b,0x25,0x3a,0x65,0xeb,0x68,0xd3,0x2b,0x1a,0xac,0x55,0xb7,0x79,0xd1};
+static bool matchesFile(const wstring &path,const std::string &expected,DWORD expectedSize=0){
+    if(expected.size()!=64)return false;
     HANDLE f=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
     if(f==INVALID_HANDLE_VALUE)return false;
-    DWORD n=0;std::vector<BYTE> bytes(3591168);
-    bool ok=GetFileSize(f,NULL)==bytes.size()&&ReadFile(f,bytes.data(),(DWORD)bytes.size(),&n,NULL)&&n==bytes.size();
+    LARGE_INTEGER size={};
+    if(!GetFileSizeEx(f,&size)||size.QuadPart<1||size.QuadPart>64*1024*1024||
+       (expectedSize&&size.QuadPart!=expectedSize)){CloseHandle(f);return false;}
+    DWORD n=0;std::vector<BYTE> bytes((size_t)size.QuadPart);
+    bool ok=ReadFile(f,bytes.data(),(DWORD)bytes.size(),&n,NULL)&&n==bytes.size();
     CloseHandle(f);if(!ok)return false;
     BCRYPT_ALG_HANDLE alg=nullptr;BCRYPT_HASH_HANDLE hash=nullptr;BYTE digest[32]={};
     if(BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,NULL,0)!=0)return false;
     ok=BCryptCreateHash(alg,&hash,NULL,0,NULL,0,0)==0&&BCryptHashData(hash,bytes.data(),n,0)==0&&
-       BCryptFinishHash(hash,digest,sizeof digest,0)==0&&!memcmp(digest,expected,sizeof expected);
+       BCryptFinishHash(hash,digest,sizeof digest,0)==0;
     if(hash)BCryptDestroyHash(hash);
-    BCryptCloseAlgorithmProvider(alg,0);return ok;
+    BCryptCloseAlgorithmProvider(alg,0);
+    static constexpr char hex[]="0123456789abcdef";
+    for(size_t i=0;i<sizeof digest;i++)
+        if(expected[2*i]!=hex[digest[i]>>4]||expected[2*i+1]!=hex[digest[i]&15])return false;
+    return ok;
 }
-static wstring previous(){wstring dir=folder();return dir.empty()?wstring():dir+L"\\Napominalka-3.19.exe";}
+static bool version320(const wstring &path){
+    return matchesFile(path,"c0e6420dfa2e4ae87efa2ab1be60757a099c490cc635994a566cfda63e67ff87",3591680);
+}
+static wstring previous(){wstring dir=folder();return dir.empty()?wstring():dir+L"\\Napominalka-3.20.exe";}
 static void retain(){
     auto old=ExePath()+L".old",dest=previous();
-    if(!dest.empty()&&version319(old))CopyFileW(old.c_str(),dest.c_str(),FALSE);
+    if(!dest.empty()&&version320(old))CopyFileW(old.c_str(),dest.c_str(),FALSE);
 }
 static void disableKeys(){
     for(int i=0;i<4;i++)UnregisterHotKey(hMain,400+i);

@@ -93,7 +93,7 @@ static Popup *cur = nullptr;
 static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // напоминание ждёт, пока закроют полноэкранное приложение
-#define APP_VERSION L"3.20"
+#define APP_VERSION L"3.21"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -298,36 +298,111 @@ static void GsiStart(HWND h) {
     if (bind(gsiSock, (sockaddr *)&a, sizeof a) || listen(gsiSock, 8)) { closesocket(gsiSock); gsiSock = INVALID_SOCKET; return; }
     WSAAsyncSelect(gsiSock, h, WM_GSI, FD_ACCEPT);
 }
-static void GsiAccept(HWND h) {
-    SOCKET c = accept(gsiSock, NULL, NULL); if (c == INVALID_SOCKET) return;
-    WSAAsyncSelect(c, h, 0, 0); u_long nb = 0; ioctlsocket(c, FIONBIO, &nb);
-    DWORD to = 300; setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&to, sizeof to);
-    std::string buf; char tmp[4096]; size_t need = (size_t)-1;
-    for (;;) {
-        int n = recv(c, tmp, sizeof tmp, 0); if (n <= 0) break;
-        buf.append(tmp, n); if (buf.size() > 262144) break;
-        size_t he = buf.find("\r\n\r\n");
-        if (he != std::string::npos) {
-            if (need == (size_t)-1) {
-                std::string hd = buf.substr(0, he); std::transform(hd.begin(), hd.end(), hd.begin(), ::tolower);
-                size_t cl = hd.find("content-length:");
-                need = he + 4 + (cl == std::string::npos ? 0 : (size_t)atoi(hd.c_str() + cl + 15));
-            }
-            if (buf.size() >= need) break;
+// The window thread never waits for another fragment. The existing one-second
+// timer expires unfinished connections only while there is a client.
+struct GsiClient {
+    std::string data;
+    size_t body=0, end=0;
+    ULONGLONG deadline=GetTickCount64()+5000;
+};
+static std::map<SOCKET,GsiClient> gsiClients;
+enum class GsiFrame { More, Invalid, Complete };
+static GsiFrame gsiFrame(GsiClient &c){
+    constexpr size_t limit=262144;
+    if(c.data.size()>limit)return GsiFrame::Invalid;
+    if(!c.body){
+        size_t he=c.data.find("\r\n\r\n");
+        if(he==std::string::npos)return c.data.size()>8192?GsiFrame::Invalid:GsiFrame::More;
+        if(he>8192||c.data.compare(0,5,"POST "))return GsiFrame::Invalid;
+        std::string hd=c.data.substr(0,he+2);
+        std::transform(hd.begin(),hd.end(),hd.begin(),[](unsigned char ch){return (char)tolower(ch);});
+        static const std::string field="\r\ncontent-length:";
+        size_t p=hd.find(field);
+        if(p==std::string::npos)return GsiFrame::Invalid;
+        p+=field.size();
+        while(hd[p]==' '||hd[p]=='\t')++p;
+        size_t n=0;
+        while(hd[p]>='0'&&hd[p]<='9'){
+            n=n*10+hd[p++]-'0';
+            if(n>limit)return GsiFrame::Invalid;
+        }
+        while(hd[p]==' '||hd[p]=='\t')++p;
+        if(!n||hd[p]!='\r'||he+4+n>limit)return GsiFrame::Invalid;
+        c.body=he+4;c.end=c.body+n;
+    }
+    return c.data.size()<c.end?GsiFrame::More:GsiFrame::Complete;
+}
+static bool applyGsi(const std::string &body){
+    // Only map.game_state represents the current match. In particular,
+    // previously.map.game_state can still describe a match that just ended.
+    auto skip=[&](size_t p){return body.find_first_not_of(" \t\r\n",p);};
+    auto first=skip(0);
+    if(first==std::string::npos||body[first]!='{'||body[body.find_last_not_of(" \t\r\n")]!='}')return false;
+    int depth=0;bool map=false,provider=false;
+    std::string state;
+    for(size_t i=0;i<body.size();++i){
+        if(body[i]=='{'||body[i]=='['){++depth;continue;}
+        if(body[i]=='}'||body[i]==']'){if(--depth<0)return false;if(depth==1)map=false;continue;}
+        if(body[i]!='"')continue;
+        size_t begin=++i;
+        for(;i<body.size()&&body[i]!='"';++i)if(body[i]=='\\')++i;
+        if(i>=body.size())return false;
+        size_t colon=skip(i+1);
+        if(colon==std::string::npos||body[colon]!=':')continue;
+        size_t val=skip(colon+1);
+        if(val==std::string::npos)return false;
+        std::string key=body.substr(begin,i-begin);
+        if(depth==1){
+            if(key=="provider"&&body[val]=='{')provider=true;
+            map=key=="map"&&body[val]=='{';
+        }else if(depth==2&&map&&key=="game_state"){
+            if(body[val]!='"')return false;
+            size_t end=body.find('"',val+1);
+            if(end==std::string::npos)return false;
+            state=body.substr(val+1,end-val-1);
         }
     }
-    const char *resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    send(c, resp, (int)strlen(resp), 0); closesocket(c);
-    size_t he = buf.find("\r\n\r\n"); if (he == std::string::npos || buf.compare(0, 4, "POST")) return;
-    std::string body = buf.substr(he + 4), state;
-    size_t gs = body.find("\"game_state\"");
-    if (gs != std::string::npos) {
-        size_t q1 = body.find('"', body.find(':', gs)), q2 = q1 == std::string::npos ? q1 : body.find('"', q1 + 1);
-        if (q2 != std::string::npos) state = body.substr(q1 + 1, q2 - q1 - 1);
+    if(depth||(!provider&&state.empty()))return false;
+    gsiLast=GetTickCount();if(!gsiLast)gsiLast=1;
+    gsiInMatch=!state.empty()&&state.find("POST_GAME")==std::string::npos&&
+               state.find("DISCONNECT")==std::string::npos&&state.find("STATE_INIT")==std::string::npos;
+    return true;
+}
+static void gsiEvent(HWND h,SOCKET s,LPARAM event){
+    int ev=WSAGETSELECTEVENT(event);
+    if(ev==FD_ACCEPT){
+        if(s!=gsiSock||WSAGETSELECTERROR(event))return;
+        SOCKET c=accept(s,nullptr,nullptr);
+        if(c==INVALID_SOCKET)return;
+        if(gsiClients.size()>=8||WSAAsyncSelect(c,h,WM_GSI,FD_READ|FD_CLOSE))closesocket(c);
+        else gsiClients.emplace(c,GsiClient{});
+        return;
     }
-    gsiLast = GetTickCount(); if (!gsiLast) gsiLast = 1;
-    gsiInMatch = !state.empty() && state.find("POST_GAME") == std::string::npos &&
-                 state.find("DISCONNECT") == std::string::npos && state.find("STATE_INIT") == std::string::npos;
+    auto it=gsiClients.find(s);
+    if(it==gsiClients.end())return;
+    if(ev==FD_READ&&!WSAGETSELECTERROR(event)){
+        char buf[8192];
+        int n=recv(s,buf,sizeof buf,0);
+        if(n<0&&WSAGetLastError()==WSAEWOULDBLOCK)return;
+        if(n>0){
+            auto &c=it->second;
+            c.data.append(buf,n);
+            auto state=gsiFrame(c);
+            if(state==GsiFrame::More)return;
+            if(state==GsiFrame::Complete){
+                applyGsi(c.data.substr(c.body,c.end-c.body));
+                static const char reply[]="HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                send(s,reply,sizeof(reply)-1,0);
+            }
+        }
+    }
+    closesocket(s);gsiClients.erase(it);
+}
+static void expireGsi(ULONGLONG now){
+    for(auto it=gsiClients.begin();it!=gsiClients.end();){
+        if(now>=it->second.deadline){closesocket(it->first);it=gsiClients.erase(it);}
+        else ++it;
+    }
 }
 
 static const wchar_t *CFG_KEY = L"Software\\StandReminder";
@@ -357,6 +432,11 @@ static void SetCfg(const wchar_t *name, DWORD v) {
 
 // ---------- статистика (хранится в реестре, не зависит от места exe) ----------
 static const wchar_t *STATS_KEY = L"Software\\StandReminder\\Stats";
+static time_t calendarDay(time_t t, int offset) {
+    struct tm m = *localtime(&t);
+    m.tm_mday += offset; m.tm_isdst = -1;
+    return mktime(&m);
+}
 static wstring DayKey(time_t t) {
     struct tm *m = localtime(&t); wchar_t b[16];
     swprintf(b, 16, L"%04d-%02d-%02d", m->tm_year + 1900, m->tm_mon + 1, m->tm_mday); return b;
@@ -400,7 +480,7 @@ static void StatAddStandUp() {
 }
 static int StatDays(int days) {      // сумма за последние N дней, включая сегодня
     int sum = 0; time_t now = time(NULL);
-    for (int i = 0; i < days; i++) sum += StatGet(DayKey(now - (time_t)i * 86400));
+    for (int i = 0; i < days; i++) sum += StatGet(DayKey(calendarDay(now, -i)));
     return sum;
 }
 static int StatBestDay() {
@@ -416,7 +496,7 @@ static int StatBestDay() {
 static int StatStreak() {           // сколько дней подряд вставал хотя бы раз
     int n = 0; time_t now = time(NULL);
     int start = StatGet(DayKey(now)) ? 0 : 1;   // сегодня ещё может быть впереди
-    for (int i = start; i < 3650; i++) { if (StatGet(DayKey(now - (time_t)i * 86400))) n++; else break; }
+    for (int i = start; i < 3650; i++) { if (StatGet(DayKey(calendarDay(now, -i)))) n++; else break; }
     return n;
 }
 static wstring Times(int n) {
@@ -447,11 +527,13 @@ static ULONGLONG RegQ(const wchar_t *key, const wstring &name) {
     if (RegGetValueW(HKEY_CURRENT_USER, key, name.c_str(), RRF_RT_REG_QWORD, NULL, &v, &sz) != ERROR_SUCCESS) return 0;
     return v;
 }
-static void SetRegQ(const wchar_t *key, const wstring &name, ULONGLONG v) {
+static bool SetRegQ(const wchar_t *key, const wstring &name, ULONGLONG v) {
     HKEY k;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, key, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
-        RegSetValueExW(k, name.c_str(), 0, REG_QWORD, (BYTE *)&v, sizeof v); RegCloseKey(k);
+        bool ok=RegSetValueExW(k, name.c_str(), 0, REG_QWORD, (BYTE *)&v, sizeof v)==ERROR_SUCCESS;
+        RegCloseKey(k);return ok;
     }
+    return false;
 }
 static void DelRegV(const wchar_t *key, const wstring &name) {
     HKEY k;
@@ -636,7 +718,15 @@ static void RemoveGameTime(const wstring &name) {      // удалить всё 
 static void RenameGame(const wstring &from, const wstring &to) {
     if (from == to) return;
     for (auto &kv : knownGames) if (kv.second == from) SetRegSz(GK_KEY, kv.first, to);
-    SetRegQ(GT_KEY, to, RegQ(GT_KEY, to) + RegQ(GT_KEY, from)); DelRegV(GT_KEY, from);
+    // Windows treats value names case-insensitively. Recreate a case-only
+    // rename with the saved value instead of merging the key with itself.
+    auto moveValue=[](const wchar_t *key,const wstring &src,const wstring &dst,ULONGLONG seconds){
+        if(CompareStringOrdinal(src.c_str(),-1,dst.c_str(),-1,TRUE)==CSTR_EQUAL){
+            DelRegV(key,src);
+            if(!SetRegQ(key,dst,seconds))SetRegQ(key,src,seconds);
+        }else if(SetRegQ(key,dst,RegQ(key,dst)+seconds))DelRegV(key,src);
+    };
+    moveValue(GT_KEY,from,to,RegQ(GT_KEY,from));
     HKEY k; std::vector<std::pair<wstring, ULONGLONG>> mv;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, GD_KEY, 0, KEY_READ, &k) == ERROR_SUCCESS) {
         for (DWORD i = 0;; i++) {
@@ -646,7 +736,7 @@ static void RenameGame(const wstring &from, const wstring &to) {
         }
         RegCloseKey(k);
     }
-    for (auto &m : mv) { DelRegV(GD_KEY, m.first + L"|" + from); wstring t = m.first + L"|" + to; SetRegQ(GD_KEY, t, RegQ(GD_KEY, t) + m.second); }
+    for (auto &m : mv) moveValue(GD_KEY,m.first+L"|"+from,m.first+L"|"+to,m.second);
     LoadGameLists();
 }
 static void AddGameExe(const wstring &path) {
@@ -716,7 +806,7 @@ static void GamePoll() {
 struct GameAgg { std::map<wstring, long long> total, today, week, month; long long day[30] = {}; long long all = 0; };
 static GameAgg GameStats() {
     GameAgg a; time_t now = time(NULL); std::map<wstring, int> idx;
-    for (int i = 0; i < 30; i++) idx[DayKey(now - (time_t)i * 86400)] = i;
+    for (int i = 0; i < 30; i++) idx[DayKey(calendarDay(now, -i))] = i;
     HKEY k;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, GT_KEY, 0, KEY_READ, &k) == ERROR_SUCCESS) {
         for (DWORD i = 0;; i++) {
@@ -925,7 +1015,7 @@ static void Draw(Graphics &g, Popup *p) {
         SolidBrush line(Color(22, 255, 255, 255));
         g.FillRectangle(&line, RectF(r.X, r.Y + top + maxH, r.Width, 1));
         for (int i = 0; i < 7; i++) {
-            time_t d = now - (time_t)(6 - i) * 86400; struct tm *tmv = localtime(&d); int wd = tmv->tm_wday;
+            time_t d = calendarDay(now, -(6 - i)); struct tm *tmv = localtime(&d); int wd = tmv->tm_wday;
             bool today = i == 6;
             float bh = v[i] ? std::max(S(5), maxH * v[i] / mx) : S(3);
             RectF br(r.X + slot * i + (slot - bw) / 2, r.Y + top + maxH - bh, bw, bh);
@@ -998,12 +1088,16 @@ static wstring EveryStr(int d) {
 static std::vector<wstring> remQueue;          // сработали, ждут показа
 static std::set<wstring> remFired;             // уже сработали в этот запуск (в реестре до «Готово»)
 static std::vector<Reminder> menuRems;
+static constexpr time_t maxReminderTime=32503593600LL; // within the Windows CRT localtime range
+static bool validTime(time_t t){return t>0 && t<=maxReminderTime && localtime(&t)!=nullptr;}
 static std::vector<Reminder> RemList() {
     std::vector<Reminder> v; HKEY k;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, REM_KEY, 0, KEY_READ, &k) != ERROR_SUCCESS) return v;
     for (DWORD i = 0;; i++) {
         wchar_t name[64], data[600]; DWORD nl = 64, dl = sizeof data - 2, type;
-        if (RegEnumValueW(k, i, name, &nl, NULL, &type, (BYTE *)data, &dl) != ERROR_SUCCESS) break;
+        LONG rc=RegEnumValueW(k, i, name, &nl, NULL, &type, (BYTE *)data, &dl);
+        if(rc==ERROR_MORE_DATA)continue;
+        if(rc!=ERROR_SUCCESS)break;
         if (type != REG_SZ) continue;
         data[dl / 2] = 0; wstring d = data; size_t tab = d.find(L'\t');
         if (tab == wstring::npos) continue;
@@ -1014,7 +1108,7 @@ static std::vector<Reminder> RemList() {
             r.every = std::max(1, _wtoi(rest.substr(0, t1).c_str())); r.base = (time_t)_wtoi64(rest.substr(t1 + 1, t2 - t1 - 1).c_str());
             r.text = rest.substr(t2 + 1); if (!r.base) r.base = r.at;
         }
-        v.push_back(r);
+        if(validTime(r.at) && (!r.every || (r.every<=3650 && validTime(r.base))))v.push_back(r);
     }
     RegCloseKey(k);
     std::sort(v.begin(), v.end(), [](const Reminder &a, const Reminder &b) { return a.at < b.at; });
@@ -1033,9 +1127,19 @@ static std::vector<Reminder> RemVisible() {    // что показывать в
     return v;
 }
 static time_t NextOccur(time_t base, int every) {   // следующий раз после «сейчас», в то же время суток
-    time_t now = time(NULL), t = base; struct tm m = *localtime(&base);
-    for (int guard = 0; guard < 5000 && t <= now; guard++) { m.tm_mday += every; m.tm_isdst = -1; t = mktime(&m); }
-    return t;
+    if(!validTime(base)||every<1||every>3650)return -1;
+    time_t now=time(NULL);
+    if(base>now)return base;
+    // Jump close to today, then compare local dates across DST changes.
+    int periods=(int)((now-base)/86400/every);
+    int days=std::max(0,periods-1)*every;
+    time_t next;
+    do {
+        next=calendarDay(base,days);
+        if(next<0)return -1;
+        days+=every;
+    }while(next<=now);
+    return next;
 }
 static void RemAdd(time_t at, const wstring &text, int every = 0) {
     static unsigned n = 0;
@@ -1049,17 +1153,23 @@ static void RemCancelPending(const wstring &id) {
     if (cur && cur->kind == P_CUSTOM && cur->customId == id) DismissAnimated();
 }
 static void RemDelete(const wstring &id) { DelRegV(REM_KEY, id); RemCancelPending(id); }
+static int monthDays(int year,int month){
+    static const int lengths[]={31,28,31,30,31,30,31,31,30,31,30,31};
+    if(month<1||month>12)return 0;
+    bool leap=year%4==0&&(year%100!=0||year%400==0);
+    return lengths[month-1]+(month==2&&leap);
+}
 static time_t AddMonths(time_t t, int months) {
     struct tm m = *localtime(&t); int day = m.tm_mday;
-    m.tm_mon += months; m.tm_mday = 1; mktime(&m);
-    static const int ML[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    int y = m.tm_year + 1900, ml = ML[m.tm_mon] + (m.tm_mon == 1 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0) ? 1 : 0);
+    m.tm_mon += months; m.tm_mday = 1; m.tm_isdst = -1; mktime(&m);
+    int ml=monthDays(m.tm_year+1900,m.tm_mon+1);
     m.tm_mday = std::min(day, ml); m.tm_isdst = -1;
     return mktime(&m);
 }
 static wstring WhenStr(time_t t) {             // «сегодня в 21:30», «завтра в 09:00», «17.12.2026 в 10:00»
+    if(!validTime(t))return L"неверная дата";
     struct tm a = *localtime(&t); time_t now = time(NULL); struct tm b = *localtime(&now);
-    time_t tm1 = now + 86400; struct tm c = *localtime(&tm1);
+    time_t tm1 = calendarDay(now, 1); struct tm c = *localtime(&tm1);
     wchar_t hm[8]; swprintf(hm, 8, L"%02d:%02d", a.tm_hour, a.tm_min);
     if (a.tm_year == b.tm_year && a.tm_yday == b.tm_yday) return wstring(L"сегодня в ") + hm;
     if (a.tm_year == c.tm_year && a.tm_yday == c.tm_yday) return wstring(L"завтра в ") + hm;
@@ -1077,39 +1187,52 @@ static void RemCheck() {                       // раз в секунду: чт
         Log(L"Сработало своё напоминание: " + r.text);
     }
 }
-static time_t RoundUp5(time_t t) { struct tm m = *localtime(&t); m.tm_sec = 0; m.tm_min = (m.tm_min + 4) / 5 * 5; m.tm_isdst = -1; return mktime(&m); }
+static time_t RoundUp5(time_t t) { struct tm m = *localtime(&t); m.tm_min = (m.tm_min + 4 + (m.tm_sec != 0)) / 5 * 5; m.tm_sec = 0; m.tm_isdst = -1; return mktime(&m); }
 // ---------- обновление одной кнопкой (новые версии лежат в GitHub Releases) ----------
 static HANDLE mtx = NULL;
+static std::string updDigest;
 static wstring updVersion, updUrl;             // найденная новая версия
 static bool updBusy = false, updManual = false, updPopupPending = false;
 static int VerNum(const wstring &v) {          // «2.10» -> 2010
     int a = 0, b = 0; swscanf(v.c_str() + (v.size() && (v[0] == L'v' || v[0] == L'V') ? 1 : 0), L"%d.%d", &a, &b); return a * 1000 + b;
 }
 static wstring TempFile(const wchar_t *name) { wchar_t t[MAX_PATH]; GetTempPathW(MAX_PATH, t); return wstring(t) + name; }
-// latest.txt в репозитории: 1-я строка — версия, 2-я — ссылка на exe (если нет — стандартная)
+// latest.txt: version, versioned URL and SHA-256. Older builds ignore the third line.
 #define UPDATE_RAW L"https://raw.githubusercontent.com/" UPDATE_REPO L"/main/"
+struct UpdateInfo { wstring version,url;std::string digest; };
+static bool parseUpdate(const std::string &data,UpdateInfo &out){
+    std::string lines[3];
+    size_t pos=0;
+    for(auto &line:lines){
+        if(pos>=data.size())return false;
+        size_t end=data.find('\n',pos);
+        line=data.substr(pos,end-pos);
+        if(!line.empty()&&line.back()=='\r')line.pop_back();
+        pos=end==std::string::npos?data.size():end+1;
+    }
+    auto &v=lines[0];size_t dot=v.find('.');
+    if(dot==std::string::npos||!dot||dot>4||dot+1>=v.size()||v.size()-dot>4||
+       v.rfind('.')!=dot||v.find_first_not_of("0123456789.")!=std::string::npos)return false;
+    wstring version(v.begin(),v.end()),url(lines[1].begin(),lines[1].end());
+    if(url!=UPDATE_RAW L"release/Napominalka-"+version+L".exe")return false;
+    if(lines[2].size()!=64||lines[2].find_first_not_of("0123456789abcdef")!=std::string::npos)return false;
+    out={version,url,lines[2]};return true;
+}
 static DWORD WINAPI UpdCheckThread(LPVOID) {    // в фоне: какая версия последняя
     wstring url = UPDATE_RAW L"latest.txt?nocache=" + std::to_wstring((long long)time(NULL));
     wstring tmp = TempFile(L"napominalka_latest.txt"); DeleteFileW(tmp.c_str());
     DeleteUrlCacheEntryW(url.c_str());
-    wstring *res = nullptr;
+    UpdateInfo *res = nullptr;
     if (URLDownloadToFileW(NULL, url.c_str(), tmp.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK) {
         HANDLE f = CreateFileW(tmp.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         if (f != INVALID_HANDLE_VALUE) {
             std::string d(4096, 0); DWORD n = 0; ReadFile(f, &d[0], (DWORD)d.size(), &n, NULL); CloseHandle(f); d.resize(n);
-            std::vector<std::string> lines; size_t p = 0;
-            while (p < d.size()) { size_t e = d.find('\n', p); if (e == std::string::npos) e = d.size();
-                std::string l = d.substr(p, e - p); while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back(); lines.push_back(l); p = e + 1; }
-            if (!lines.empty() && !lines[0].empty() && isdigit((unsigned char)lines[0][0])) {
-                wstring ver(lines[0].begin(), lines[0].end());
-                wstring dl = lines.size() > 1 && !lines[1].compare(0, 8, "https://") ? wstring(lines[1].begin(), lines[1].end())
-                                                                                    : wstring(UPDATE_RAW L"release/Napominalka.exe");
-                res = new wstring(ver + L"\n" + dl);
-            }
+            UpdateInfo info;
+            if(parseUpdate(d,info))res=new UpdateInfo(info);
         }
         DeleteFileW(tmp.c_str());
     }
-    PostMessageW(hMain, WM_UPDCHECKED, 0, (LPARAM)res);
+    if(!PostMessageW(hMain, WM_UPDCHECKED, 0, (LPARAM)res))delete res;
     return 0;
 }
 static void UpdCheck(bool manual) {
@@ -1122,13 +1245,16 @@ static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); r
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
     bool ok=false;
-    if(maintenance::rollback&&maintenance::version319(maintenance::previous()))
+    if(maintenance::rollback&&maintenance::version320(maintenance::previous()))
         ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
     else {
         DeleteUrlCacheEntryW(updUrl.c_str());
         ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
     }
-    if(maintenance::rollback&&ok&&!maintenance::version319(dst)){DeleteFileW(dst.c_str());ok=false;}
+    if(ok&&!(maintenance::rollback?maintenance::version320(dst):maintenance::matchesFile(dst,updDigest))){
+        DeleteFileW(dst.c_str());ok=false;
+        Log(L"Контрольная сумма обновления не совпала. Установка отменена.");
+    }
     if (ok) {                                       // проверка: это exe и он не обрезан
         HANDLE f = CreateFileW(dst.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         char mz[2] = {}; DWORD n = 0; LARGE_INTEGER sz = {};
@@ -1170,7 +1296,6 @@ static void UpdLocked(const wstring &exe,const wstring &neu,DWORD error){
 static unsigned updAttempts=0;
 static void UpdInstall() {                      // заменить себя новым файлом и перезапуститься
     wstring exe = ExePath(), neu = exe + L".new", old = exe + L".old";
-    DeleteFileW(old.c_str());
     if (!MoveFileExW(exe.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         DWORD error=GetLastError();
         // Sync clients and scanners sometimes hold the file for a few seconds.
@@ -1185,8 +1310,9 @@ static void UpdInstall() {                      // заменить себя н�
         return;
     }
     if (!MoveFileExW(neu.c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        MoveFileExW(old.c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING);   // вернуть как было
-        MessageBoxW(hMain, L"Не получилось установить новую версию. Старая версия осталась на месте.", L"Напоминалка", MB_ICONWARNING | MB_TOPMOST);
+        bool restored=MoveFileExW(old.c_str(),exe.c_str(),MOVEFILE_REPLACE_EXISTING)!=FALSE;
+        if(!restored)KillTimer(hMain,T_DELOLD);
+        MessageBoxW(hMain, restored?L"Не получилось установить новую версию. Старая версия восстановлена.":L"Не получилось вернуть файл программы на место. Предыдущая версия сохранена рядом с расширением .old.", L"Напоминалка", MB_ICONWARNING | MB_TOPMOST);
         return;
     }
     Log(L"Обновление установлено: " APP_VERSION L" → " + updVersion + L", перезапуск");
@@ -1196,6 +1322,7 @@ static void UpdInstall() {                      // заменить себя н�
     STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
     if (!CreateProcessW(exe.c_str(), cmd.data(), NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
         bool restored=MoveFileExW(old.c_str(),exe.c_str(),MOVEFILE_REPLACE_EXISTING)!=FALSE;
+        if(!restored)KillTimer(hMain,T_DELOLD);
         mtx=CreateMutexW(NULL,TRUE,L"StandReminder_SingleInstance");
         Shell_NotifyIconW(NIM_ADD,&nid);
         MessageBoxW(hMain,restored?L"Не удалось запустить обновление. Предыдущая версия восстановлена.":L"Не удалось запустить обновление. Файл предыдущей версии сохранён с расширением .old.",L"Напоминалка",MB_TOPMOST|MB_ICONWARNING);
@@ -1214,13 +1341,21 @@ static void RepeatLater() {
 static void ShowPopup(Kind kind);
 static bool blackAuto = false;
 #include "oled.h"
+// The queue stores delivery order. The owning subsystem can still cancel or
+// reschedule an entry while it is waiting. Only the front item can play sound.
+struct Notice { Kind kind; wstring id; int minutes=0; bool silent=false; };
+static std::deque<Notice> notices;
+static void deferVisibleNotice(const Popup &popup){
+    if(popup.kind==P_CUSTOM)remQueue.insert(remQueue.begin(),popup.customId);
+    notices.push_front({popup.kind,popup.customId,popup.kind==P_TIMER?timerFiredMin:0,true});
+}
 static wstring showCustomId;
 namespace protection {static void reset();}
 static void ShowPopup(Kind kind) {
     protection::reset();
     if (cur && cur->kind == P_REMIND && kind != P_REMIND && kind != P_DONE && kind != P_QUIT)
         RepeatLater();  // таймер или статистика вытеснили напоминание
-    if (cur && cur->kind == P_CUSTOM && !cur->closing) remQueue.insert(remQueue.begin(), cur->customId);   // вернётся позже
+    if (cur && !cur->closing && (cur->kind==P_CUSTOM||cur->kind==P_TIMER)) deferVisibleNotice(*cur);
     if (cur) { DestroyWindow(cur->hwnd); cur = nullptr; }
     Popup *p = new Popup(); p->kind = kind;
     p->label = L"НАПОМИНАЛКА  ·  " + Clock(time(NULL));
@@ -1239,7 +1374,7 @@ static void ShowPopup(Kind kind) {
         p->nb = 1; p->btn[0] = { {}, L"Отлично", true };
         break;
     case P_STATS: {
-        for (int i = 0; i < 7; i++) p->chartV[i] = (int)StatGet(DayKey(time(NULL) - (time_t)(6 - i) * 86400));
+        for (int i = 0; i < 7; i++) p->chartV[i] = (int)StatGet(DayKey(calendarDay(time(NULL), -(6 - i))));
         int today = StatGet(DayKey(time(NULL))), total = (int)StatGet(L"Total"), steps = (int)GetCfg(L"StepsPerDay", 6500);
         p->title = L"Сегодня ты вставал " + Times(today);
         p->text = Min(stood(DayKey(time(NULL)))) + L" на ногах   ·   серия " + Days(StatStreak()) + L" подряд";
@@ -1306,7 +1441,7 @@ static void ShowPopup(Kind kind) {
         break; }
     case P_NEWS:
         p->title=L"Что нового в версии " APP_VERSION;
-        p->text=L"Напоминание об очистке OLED повторяется каждые 10 минут. Если вы пропустили его, пока были вдали от ПК, оно вернётся после перерыва.";
+        p->text=L"Таймер и личные напоминания скрываются при возврате в игру. Исправлены импорт статистики, переименование игр и защита от повторной очистки OLED.";
         p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
         p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
     case P_OLED:
@@ -1458,17 +1593,22 @@ static LRESULT CALLBACK PopupProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             Render(p);
             if (el >= 1) { KillTimer(h, T_ANIM); if (p->closing) DestroyWindow(h); }
         } else if (wp == T_TOP) {
-            if(!p->closing&&cur==p&&(p->kind==P_NEWS||p->kind==P_UPDATE)&&ShouldDefer()){
+            if(!p->closing&&cur==p&&!p->dragging&&(p->kind==P_TIMER||p->kind==P_CUSTOM)&&
+               (ShouldDefer()||oled::blackVisible())){
+                deferVisibleNotice(*p);
+                cur=nullptr;DestroyWindow(h);return 0;
+            }
+            if(!p->closing&&cur==p&&(p->kind==P_NEWS||p->kind==P_UPDATE)&&(ShouldDefer()||oled::blackVisible())){
                 if(p->kind==P_NEWS)maintenance::news=true;else updPopupPending=true;
                 DismissAnimated();return 0;
             }
             if (!p->closing && cur==p && p->kind==P_OLED &&
-                (oled::warning||oled::requested ? (ShouldDefer()||gameSession()||DisplayRequired())
-                                               : oled::noticeBlocked(IsFullscreenApp()))) {
+                (oled::manualBlack() || (oled::warning||oled::requested ? (ShouldDefer()||gameSession()||DisplayRequired())
+                                               : oled::noticeBlocked(IsFullscreenApp())))) {
                 DismissAnimated();return 0;
             }
             // Убираем уже показанное окно без повторной постановки в очередь.
-            if (!p->closing && !p->dragging && cur == p && (p->kind == P_REMIND || p->kind == P_DONE) && ShouldDefer()) {
+            if (!p->closing && !p->dragging && cur == p && (p->kind == P_REMIND || p->kind == P_DONE) && (ShouldDefer()||oled::blackVisible())) {
                 bool remind = p->kind == P_REMIND;
                 cur = nullptr; DestroyWindow(h);
                 if (remind) RepeatLater();
@@ -2061,10 +2201,16 @@ static bool AskText(HWND owner, const wchar_t *title, const wchar_t *prompt, wst
     out = r; return inputOk && (allowEmpty || !r.empty());
 }
 static std::string W2U(const wstring &w) {
-    char b[1024]; int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, b, sizeof b, NULL, NULL); return n > 0 ? std::string(b) : "";
+    int n=WideCharToMultiByte(CP_UTF8,0,w.data(),(int)w.size(),nullptr,0,nullptr,nullptr);
+    std::string out(n,0);
+    if(n)WideCharToMultiByte(CP_UTF8,0,w.data(),(int)w.size(),out.data(),n,nullptr,nullptr);
+    return out;
 }
 static wstring U2W(const std::string &u) {
-    wchar_t b[512]; int n = MultiByteToWideChar(CP_UTF8, 0, u.c_str(), -1, b, 512); return n > 0 ? wstring(b) : L"";
+    int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,u.data(),(int)u.size(),nullptr,0);
+    wstring out(n,0);
+    if(n)MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,u.data(),(int)u.size(),out.data(),n);
+    return out;
 }
 static std::vector<QuitItem> menuQuits;
 static std::vector<wstring> menuGames;     // список, по которому построено меню
@@ -2079,6 +2225,10 @@ static bool AskRepeat(HWND h, int every) {       // повторяющееся: 
     if (!AskText(h, L"Повторяющееся напоминание", prompt.c_str(), text, &st, true, 120)) return false;
     struct tm t = {}; t.tm_year = st.wYear - 1900; t.tm_mon = st.wMonth - 1; t.tm_mday = st.wDay; t.tm_hour = st.wHour; t.tm_min = st.wMinute; t.tm_isdst = -1;
     time_t at = mktime(&t);
+    if(!validTime(at)){
+        MessageBoxW(h,L"Выберите дату в допустимом диапазоне.",L"Напоминалка",MB_ICONWARNING|MB_TOPMOST);
+        return false;
+    }
     if (at <= now) at = NextOccur(at, every);          // первый раз в прошлом — берём ближайший будущий
     RemAdd(at, text, every);
     Log(L"Добавлено повторяющееся (" + EveryStr(every) + L"), первый раз " + WhenStr(at));
@@ -2086,6 +2236,7 @@ static bool AskRepeat(HWND h, int every) {       // повторяющееся: 
 }
 static void RemShift(const Reminder &r, int days) {     // сдвинуть расписание на N дней
     struct tm m = *localtime(&r.base); m.tm_mday += days; m.tm_isdst = -1; time_t nb = mktime(&m);
+    if(!validTime(nb))return;
     time_t at = nb; if (at <= time(NULL)) at = NextOccur(nb, r.every);
     RemSave(r.id, at, r.text, r.every, at); RemCancelPending(r.id);
 }
@@ -2115,10 +2266,108 @@ static bool PickFile(HWND h, bool save, wchar_t *path) {
     o.Flags = OFN_NOCHANGEDIR | (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
     return save ? GetSaveFileNameW(&o) : GetOpenFileNameW(&o);
 }
+// Parse the entire export before offering to replace anything in HKCU.
+// Older v1 exports always include StepsPerDay. New exports also declare
+// the payload size, so a file cut at a complete line is detected.
+static constexpr DWORD statsLimit=32u*1024*1024;
+static const std::string statsHeader="Napominalka stats v1\r\n";
+struct StatsImport {
+    std::vector<std::pair<wstring,DWORD>> rows;
+    std::vector<QuitItem> quits;
+    std::vector<std::pair<wstring,ULONGLONG>> gTot,gDay;
+    std::vector<std::pair<wstring,wstring>> gExe;
+    std::vector<wstring> gIgn;
+    std::vector<Reminder> rems;
+    int total=-1,steps=-1,days=0;
+};
+static bool validDay(const std::string &key){
+    if(key.size()!=10||key[4]!='-'||key[7]!='-')return false;
+    for(size_t i=0;i<10;++i)if(i!=4&&i!=7&&(key[i]<'0'||key[i]>'9'))return false;
+    int year=atoi(key.c_str()),month=atoi(key.c_str()+5),day=atoi(key.c_str()+8);
+    return year>=1601&&day>=1&&day<=monthDays(year,month);
+}
+static bool parseStats(const std::string &d,StatsImport &out){
+    if(d.empty()||d.size()>statsLimit||d.back()!='\n'||d.find('\0')!=std::string::npos)return false;
+    auto number=[](const std::string &s,long long limit)->long long{
+        if(s.empty())return -1;
+        long long n=0;
+        for(char c:s){
+            if(c<'0'||c>'9'||n>(limit-(c-'0'))/10)return -1;
+            n=n*10+c-'0';
+        }
+        return n;
+    };
+    long long sum=0;
+    for(size_t pos=0;pos<d.size();){
+        size_t e=d.find('\n',pos);
+        std::string line=d.substr(pos,e-pos);
+        if(!line.empty()&&line.back()=='\r')line.pop_back();
+        bool header=pos==0;pos=e+1;
+        if(header){if(line!="Napominalka stats v1")return false;continue;}
+        if(line.empty())continue;
+        size_t eq=line.find('=');
+        if(line.rfind("Game",0)==0)eq=line.rfind('=');
+        if(eq==std::string::npos||!eq)return false;
+        std::string key=line.substr(0,eq),v=line.substr(eq+1);
+        if(key=="BodyBytes"){
+            if(number(v,statsLimit)!=(long long)(d.size()-pos))return false;
+        }else if(key.rfind("Rem:",0)==0||key.rfind("RemR:",0)==0){
+            bool recurring=key[3]=='R';
+            Reminder r={U2W(key.substr(recurring?5:4)),0,L""};
+            auto field=[&](long long limit){
+                size_t sc=v.find(';');if(sc==std::string::npos)return -1LL;
+                auto n=number(v.substr(0,sc),limit);v.erase(0,sc+1);return n;
+            };
+            r.at=field(maxReminderTime);
+            if(recurring){
+                r.every=(int)field(3650);r.base=field(maxReminderTime);
+                if(r.every<1||!validTime(r.base))return false;
+            }
+            r.text=U2W(v);
+            if(!validTime(r.at)||r.id.empty()||r.id.size()>=64||r.text.empty()||r.text.size()>512)return false;
+            out.rems.push_back(r);
+        }else if(key.rfind("GameExe:",0)==0||key.rfind("GameIgnore:",0)==0){
+            bool ignore=key[4]=='I';
+            wstring path=U2W(key.substr(ignore?11:8)),name=U2W(v);
+            if(path.empty()||path.size()>=1024||name.empty()||name.size()>=256)return false;
+            if(ignore)out.gIgn.push_back(path);else out.gExe.push_back({path,name});
+        }else if(key.rfind("GameTotal:",0)==0||key.rfind("GameDay:",0)==0){
+            bool total=key[4]=='T';
+            std::string id=key.substr(total?10:8);
+            if(!total&&(id.size()<=11||id[10]!='|'||!validDay(id.substr(0,10))))return false;
+            auto n=number(v,maxReminderTime);
+            wstring name=U2W(id);
+            if(n<0||name.empty()||name.size()>=(total?256u:267u))return false;
+            (total?out.gTot:out.gDay).push_back({name,(ULONGLONG)n});
+        }else if(key.rfind("Quit:",0)==0){
+            size_t sc=v.find(';');
+            wstring name=U2W(key.substr(5));
+            time_t start=number(v.substr(0,sc),maxReminderTime);
+            time_t best=sc==std::string::npos?0:number(v.substr(sc+1),maxReminderTime);
+            if(name.empty()||name.size()>=128||!validTime(start)||best<0)return false;
+            out.quits.push_back({name,start,best});
+        }else{
+            bool minutes=key.rfind("M_",0)==0||key.rfind("C_",0)==0;
+            int n=(int)number(v,minutes?6000000:100000);
+            if(n<0)return false;
+            if(key=="StepsPerDay"){if(!n||out.steps>=0)return false;out.steps=n;}
+            else if(key=="Total")out.total=n;
+            else{
+                auto day=key.substr(minutes?2:0);
+                if(!(minutes&&day=="Total")&&!validDay(day))return false;
+                out.rows.push_back({wstring(key.begin(),key.end()),(DWORD)n});
+                if(!minutes){++out.days;sum+=n;}
+            }
+        }
+    }
+    if(out.steps<0||sum>INT_MAX)return false;
+    if(out.total<0)out.total=(int)sum;
+    return true;
+}
 static void ExportStats(HWND h) {
     wchar_t path[MAX_PATH] = L"Напоминалка_статистика.txt";
     if (!PickFile(h, true, path)) return;
-    std::string out = "Napominalka stats v1\r\n";
+    std::string out;
     HKEY k;
     for(auto key:{STATS_KEY,MINUTES_KEY})if (RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_READ, &k) == ERROR_SUCCESS) {
         for (DWORD i = 0;; i++) {
@@ -2149,9 +2398,20 @@ static void ExportStats(HWND h) {
         }
         RegCloseKey(gk);
     }
-    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    DWORD wr = 0; bool ok = f != INVALID_HANDLE_VALUE && WriteFile(f, out.data(), (DWORD)out.size(), &wr, NULL) && wr == out.size();
-    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    out=statsHeader+"BodyBytes="+std::to_string(out.size())+"\r\n"+out;
+    if(out.size()>statsLimit){MessageBoxW(h,L"Файл статистики превышает 32 МБ.",L"Напоминалка",MB_ICONWARNING|MB_TOPMOST);return;}
+    // Avoid truncating the user's last good export on a partial write.
+    wstring dir=path;dir.resize(dir.find_last_of(L"\\/")+1);
+    wchar_t temp[MAX_PATH]={};
+    bool ok=!dir.empty()&&GetTempFileNameW(dir.c_str(),L"npr",0,temp);
+    if(ok){
+        HANDLE file=CreateFileW(temp,GENERIC_WRITE,0,nullptr,TRUNCATE_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        DWORD wr=0;
+        ok=file!=INVALID_HANDLE_VALUE&&WriteFile(file,out.data(),(DWORD)out.size(),&wr,nullptr)&&wr==out.size()&&FlushFileBuffers(file);
+        if(file!=INVALID_HANDLE_VALUE)CloseHandle(file);
+        ok=ok&&MoveFileExW(temp,path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
+        if(!ok)DeleteFileW(temp);
+    }
     MessageBoxW(h, ok ? L"Статистика сохранена в файл.\n\nСкопируйте его на флешку или в облако. После переустановки Windows "
                         L"запустите Напоминалку и выберите «Изменить статистику → Загрузить из файла…»."
                       : L"Не получилось сохранить файл.", L"Напоминалка", (ok ? MB_ICONINFORMATION : MB_ICONWARNING) | MB_TOPMOST);
@@ -2161,61 +2421,25 @@ static bool ImportStats(HWND h) {
     if (!PickFile(h, false, path)) return false;
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) { MessageBoxW(h, L"Не получилось открыть файл.", L"Напоминалка", MB_ICONWARNING | MB_TOPMOST); return false; }
-    std::string d(1 << 20, 0); DWORD n = 0; ReadFile(f, &d[0], (DWORD)d.size(), &n, NULL); CloseHandle(f); d.resize(n);
-    if (d.compare(0, 17, "Napominalka stats")) { MessageBoxW(h, L"Это не файл статистики Напоминалки.", L"Напоминалка", MB_ICONWARNING | MB_TOPMOST); return false; }
-    std::vector<std::pair<wstring, DWORD>> rows; long sum = 0, total = -1, steps = -1; size_t pos = 0;
-    std::vector<QuitItem> quits; std::vector<std::pair<wstring, ULONGLONG>> gTot, gDay; std::vector<std::pair<wstring, wstring>> gExe; std::vector<wstring> gIgn; std::vector<Reminder> rems;
-    while (pos < d.size()) {
-        size_t e = d.find('\n', pos); if (e == std::string::npos) e = d.size();
-        std::string line = d.substr(pos, e - pos); pos = e + 1;
-        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-        size_t eq = line.find('='); if (eq == std::string::npos) continue;
-        std::string key = line.substr(0, eq);
-        if (!key.compare(0, 5, "RemR:")) {            // повторяющееся: время;дни;база;текст
-            std::string v = line.substr(eq + 1); size_t a1 = v.find(';'), a2 = a1 == std::string::npos ? a1 : v.find(';', a1 + 1), a3 = a2 == std::string::npos ? a2 : v.find(';', a2 + 1);
-            if (a3 != std::string::npos) {
-                Reminder r; r.id = U2W(key.substr(5)); r.at = (time_t)atoll(v.c_str()); r.every = std::max(1, atoi(v.c_str() + a1 + 1));
-                r.base = (time_t)atoll(v.c_str() + a2 + 1); r.text = U2W(v.substr(a3 + 1));
-                if (r.at > 0 && !r.id.empty()) rems.push_back(r);
-            }
-            continue;
-        }
-        if (!key.compare(0, 4, "Rem:")) {
-            size_t sc2 = line.find(';', eq); long long at = atoll(line.c_str() + eq + 1);
-            if (sc2 != std::string::npos && at > 0) rems.push_back({ U2W(key.substr(4)), (time_t)at, U2W(line.substr(sc2 + 1)) });
-            continue;
-        }
-        if (!key.compare(0, 8, "GameExe:")) { gExe.push_back({ U2W(key.substr(8)), U2W(line.substr(eq + 1)) }); continue; }
-        if (!key.compare(0, 11, "GameIgnore:")) { gIgn.push_back(U2W(key.substr(11))); continue; }
-        if (!key.compare(0, 10, "GameTotal:") || !key.compare(0, 8, "GameDay:")) {
-            bool tot = key[4] == 'T'; wstring nm = U2W(key.substr(tot ? 10 : 8)); long long v = atoll(line.c_str() + eq + 1);
-            if (!nm.empty() && v > 0) (tot ? gTot : gDay).push_back({ nm, (ULONGLONG)v });
-            continue;
-        }
-        if (!key.compare(0, 5, "Quit:")) {          // отказ: начало;рекорд
-            long long st = atoll(line.c_str() + eq + 1); size_t sc2 = line.find(';', eq);
-            long long bs = sc2 == std::string::npos ? 0 : atoll(line.c_str() + sc2 + 1);
-            wstring nm = U2W(key.substr(5)); if (!nm.empty() && st > 0) quits.push_back({ nm, (time_t)st, (time_t)(bs > 0 ? bs : 0) });
-            continue;
-        }
-        long v = atol(line.c_str() + eq + 1);
-        if((key.rfind("M_",0)==0||key.rfind("C_",0)==0)&&(key.substr(2)=="Total"||key.size()==12)){
-            if(v>=0&&v<=6000000)rows.push_back({wstring(key.begin(),key.end()),(DWORD)v});
-            continue;
-        }
-        if (v < 0 || v > 100000) continue;
-        if (key == "Total") total = v;
-        else if (key == "StepsPerDay") steps = v;
-        else if (key.size() == 10 && key[4] == '-' && key[7] == '-') { rows.push_back({ wstring(key.begin(), key.end()), (DWORD)v }); sum += v; }
+    LARGE_INTEGER size={};
+    bool ok=GetFileSizeEx(f,&size)&&size.QuadPart>0&&size.QuadPart<=statsLimit;
+    std::string d(ok?(size_t)size.QuadPart:0,0);DWORD n=0;
+    ok=ok&&ReadFile(f,d.data(),(DWORD)d.size(),&n,nullptr)&&n==d.size();
+    CloseHandle(f);
+    StatsImport data;
+    if(!ok||!parseStats(d,data)){
+        MessageBoxW(h,L"Не удалось полностью прочитать статистику. Проверьте формат файла и размер (до 32 МБ). Текущие данные сохранены.",L"Напоминалка",MB_ICONWARNING|MB_TOPMOST);
+        return false;
     }
-    wstring q = L"В файле: " + Days((int)rows.size()) + L" с записями, всего " + Times((int)(total >= 0 ? total : sum)) +
+    auto &[rows,quits,gTot,gDay,gExe,gIgn,rems,total,steps,days]=data;
+    wstring q = L"В файле: " + Days(days) + L" с записями, всего " + Times(total) +
                 (quits.empty() ? L"" : L", отказов: " + std::to_wstring(quits.size())) +
                 (gTot.empty() ? L"" : L", игр: " + std::to_wstring(gTot.size())) +
                 L".\n\nЗаменить текущую статистику данными из файла?";
     if (MessageBoxW(h, q.c_str(), L"Напоминалка", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) != IDYES) return false;
     StatResetAll();
     for (auto &r : rows) StatSet(r.first, r.second);
-    StatSet(L"Total", (DWORD)(total >= 0 ? total : sum));
+    StatSet(L"Total", (DWORD)total);
     if (steps > 0) SetCfg(L"StepsPerDay", (DWORD)steps);
     if (!gTot.empty() || !gDay.empty()) {           // время в играх из файла заменяет текущее
         RegDeleteKeyW(HKEY_CURRENT_USER, GT_KEY); RegDeleteKeyW(HKEY_CURRENT_USER, GD_KEY);
@@ -2529,9 +2753,9 @@ static void HandleCmd(HWND h, int c) {
         else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
         else if(c==Rollback){
             if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
-            if(MessageBoxW(h,L"Установить версию 3.19 и перезапустить программу? Настройки останутся в реестре. Напоминание OLED снова будет повторяться через 30 минут.",L"Возврат к 3.19",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(MessageBoxW(h,L"Установить версию 3.20 и перезапустить программу? Настройки останутся в реестре. Исправления версии 3.21 будут отменены.",L"Возврат к 3.20",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
             if(updBusy||oled::finish||oled::busy)return;
-            rollback=true;updPopupPending=false;updVersion=L"3.19";updUrl=UPDATE_RAW L"release/Napominalka-3.19.exe";UpdStartDownload();
+            rollback=true;updPopupPending=false;updVersion=L"3.20";updUrl=UPDATE_RAW L"release/Napominalka-3.20.exe";UpdStartDownload();
             if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
         }
         return;
@@ -2543,7 +2767,7 @@ static void HandleCmd(HWND h, int c) {
             if (c == M_NOW) {
                 if(dueAction==ACT_DONE||(cur&&cur->kind==P_REMIND))return;
                 dueAction=ACT_NONE;pendingKind=P_REMIND;
-                if(!cur&&!ShouldDefer()){pendingKind=-1;ShowPopup(P_REMIND);}
+                if(!cur&&!ShouldDefer()&&!oled::blackVisible()){pendingKind=-1;ShowPopup(P_REMIND);}
                 UpdateTip();
             }
             else if (c == M_AUTO) SetAutoStart(!AutoStartOn());
@@ -2668,9 +2892,12 @@ static void HandleCmd(HWND h, int c) {
             else if (c == M_DOTA_OFF) DisconnectDota(h);
             else if (c == M_AWAY) SetCfg(L"CountAway", !CountAway());
             else if (c == M_ALREADY) {   // встал сам, без напоминания: засчитать и начать час заново
-                StatAddStandUp(); sittingSince = time(NULL); pendingKind = -1;
+                // «Да, встал» already credited the current break.
+                if(dueAction!=ACT_DONE)StatAddStandUp();
+                sittingSince = time(NULL); pendingKind = -1;
                 Schedule(WORK_MIN, ACT_REMIND);
-                if(cur&&cur->kind!=P_REMIND)pendingKind=P_DONE;else ShowPopup(P_DONE);
+                if((cur&&cur->kind!=P_REMIND)||ShouldDefer()||oled::blackVisible())pendingKind=P_DONE;
+                else ShowPopup(P_DONE);
             }
             else if (c >= M_ST_MINUS && c <= M_ST_RESET) {
                 if (c == M_ST_MINUS) StatAdjustToday(-1);
@@ -2826,7 +3053,7 @@ static void HBars(const HubCtx &c, RectF r, const int *val, int n, bool minutes,
     float slot = v.Width / n, top = S(18), bot = S(20), maxH = v.Height - top - bot, bw = std::min(slot * 0.56f, S(34));
     SolidBrush line(Color(22, 255, 255, 255)); c.g->FillRectangle(&line, RectF(v.X, v.Y + top + maxH, v.Width, 1));
     for (int i = 0; i < n; i++) {
-        time_t d = now - (time_t)(n - 1 - i) * 86400; struct tm *tmv = localtime(&d); int wd = tmv->tm_wday, md = tmv->tm_mday;
+        time_t d = calendarDay(now, -(n - 1 - i)); struct tm *tmv = localtime(&d); int wd = tmv->tm_wday, md = tmv->tm_mday;
         bool today = i == n - 1;
         float bh = val[i] ? std::max(S(5), maxH * val[i] / mx) : S(3);
         RectF br(v.X + slot * i + (slot - bw) / 2, v.Y + top + maxH - bh, bw, bh);
@@ -2888,7 +3115,7 @@ static float HubHome(const HubCtx &c, float x, float y, float w) {
     y = f.y + S(36) + S(26);
     HCard(c, RectF(x, y, w, S(200)));
     HLabel(c, RectF(x + S(18), y + S(14), w, S(22)), L"Подходы за неделю", S(14), H_TEXT, true);
-    int v7[7]; for (int i = 0; i < 7; i++) v7[i] = (int)StatGet(DayKey(now - (time_t)(6 - i) * 86400));
+    int v7[7]; for (int i = 0; i < 7; i++) v7[i] = (int)StatGet(DayKey(calendarDay(now, -(6 - i))));
     HBars(c, RectF(x + S(18), y + S(44), w - S(36), S(140)), v7, 7, false, H_G1, H_G2);
     return y + S(200);
 }
@@ -2904,7 +3131,7 @@ static float HubStats(const HubCtx &c, float x, float y, float w) {
     y += ch + S(16);
     HCard(c, RectF(x, y, w, S(210)));
     HLabel(c, RectF(x + S(18), y + S(14), w, S(22)), L"Последние 14 дней", S(14), H_TEXT, true);
-    int v14[14]; for (int i = 0; i < 14; i++) v14[i] = (int)StatGet(DayKey(now - (time_t)(13 - i) * 86400));
+    int v14[14]; for (int i = 0; i < 14; i++) v14[i] = (int)StatGet(DayKey(calendarDay(now, -(13 - i))));
     HBars(c, RectF(x + S(18), y + S(44), w - S(36), S(150)), v14, 14, false, H_G1, H_G2);
     y += S(226);
     HCard(c, RectF(x, y, w, S(150)));
@@ -3091,9 +3318,9 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
-    Btn(L"История изменений",L"Версии 3.3–3.20",L"Открыть",maintenance::Changes);
+    Btn(L"История изменений",L"Версии 3.3–3.21",L"Открыть",maintenance::Changes);
     Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
-    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.19…",maintenance::Rollback);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.20…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;
@@ -3227,10 +3454,6 @@ static void HubShow() {
     SetTimer(hHub, 1, 1000, NULL);
 }
 
-// The queue stores delivery order. The owning subsystem can still cancel or
-// reschedule an entry while it is waiting. Only the front item can play sound.
-struct Notice { Kind kind; wstring id; int minutes=0; };
-static std::deque<Notice> notices;
 static void dispatch(bool ready){
     auto pending=[](Kind k,const wstring &id=L""){
         return std::any_of(notices.begin(),notices.end(),[&](const Notice &n){return n.kind==k&&n.id==id;});
@@ -3240,20 +3463,21 @@ static void dispatch(bool ready){
     if(pendingKind>=0&&!pending((Kind)pendingKind))notices.push_back({(Kind)pendingKind,L""});
     if(!ready||oled::busy||oled::finish||oled::announcing||oled::warning)return;
     if(notices.empty()&&!maintenance::news&&!updPopupPending)return;
+    if(oled::blackVisible())return;
     if(cur&&(cur->dragging||(cur->kind!=P_STATS&&cur->kind!=P_POSDEMO&&cur->kind!=P_GAMES&&cur->kind!=P_QUITS)))return;
     while(!notices.empty()){
         Notice n=notices.front();notices.pop_front();
         if(n.kind==P_TIMER){
             timerFiredMin=n.minutes;
             ShowPopup(P_TIMER);
-            if(VoiceOn())Speak(2);else Chime();
+            if(!n.silent){if(VoiceOn())Speak(2);else Chime();}
         }else if(n.kind==P_CUSTOM){
             auto pos=std::find(remQueue.begin(),remQueue.end(),n.id);
             if(pos==remQueue.end())continue;
             remQueue.erase(pos);
             Reminder r;
             if(!RemGet(n.id,r)||r.at>time(NULL)||(r.every&&!RepeatOn()))continue;
-            showCustomId=n.id;ShowPopup(P_CUSTOM);Chime();
+            showCustomId=n.id;ShowPopup(P_CUSTOM);if(!n.silent)Chime();
         }else{
             if(pendingKind!=n.kind)continue;
             pendingKind=-1;ShowPopup(n.kind);UpdateTip();
@@ -3261,7 +3485,7 @@ static void dispatch(bool ready){
         }
         return;
     }
-    if(!gamePause()&&!away&&!cur&&!oled::blackVisible()){
+    if(!gamePause()&&!away&&!cur){
         if(maintenance::news){maintenance::news=false;ShowPopup(P_NEWS);}
         else if(updPopupPending&&!updBusy&&!updVersion.empty()){updPopupPending=false;ShowPopup(P_UPDATE);}
     }
@@ -3305,15 +3529,15 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_UPDCHECKED: {
-        updBusy = false; wstring *r = (wstring *)lp;
+        updBusy = false; UpdateInfo *r = (UpdateInfo *)lp;
         if (!r) { if (updManual) MessageBoxW(h, L"Не удалось проверить обновления (нет интернета?). Попробуйте позже.", L"Напоминалка", MB_ICONWARNING | MB_TOPMOST); return 0; }
-        size_t nl = r->find(L'\n'); wstring tag = r->substr(0, nl), url = r->substr(nl + 1); delete r;
+        auto [tag,url,digest]=*r; delete r;
         if (VerNum(tag) <= VerNum(APP_VERSION)) {
             updVersion.clear(); updUrl.clear();
             if (updManual) MessageBoxW(h, L"У вас последняя версия: " APP_VERSION L".", L"Напоминалка", MB_ICONINFORMATION | MB_TOPMOST);
             return 0;
         }
-        updVersion = tag[0] == L'v' ? tag.substr(1) : tag; updUrl = url;
+        updVersion=tag; updUrl=url; updDigest=digest;
         Log(L"Найдена новая версия " + updVersion);
         if (updManual) {
             wstring q = L"Доступна версия " + updVersion + L" (у вас " APP_VERSION L").\n\nОбновить сейчас? Программа перезапустится, статистика и настройки сохранятся.";
@@ -3331,7 +3555,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if(maintenance::rollback){maintenance::rollback=false;updVersion.clear();updUrl.clear();}
         return 0;
     case WM_GSI:
-        if (WSAGETSELECTEVENT(lp) == FD_ACCEPT) GsiAccept(h);
+        gsiEvent(h,(SOCKET)wp,lp);
         return 0;
     case WM_TIMER:
         if(wp==T_UPDRETRY){
@@ -3366,6 +3590,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 if(focus&&gameName(ForegroundExe().c_str()))namedGame=true;
             }
         }
+        if(!gsiClients.empty())expireGsi(GetTickCount64());
         CheckAway();
         if (timerEnd) {
             if (time(NULL) >= timerEnd) {
@@ -3433,6 +3658,8 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_DESTROY:
+        expireGsi(~0ULL);
+        if(gsiSock!=INVALID_SOCKET){closesocket(gsiSock);gsiSock=INVALID_SOCKET;}
         oled::setShortcut(false,false);
         if(maintenance::shortcuts)maintenance::disableKeys();
         protection::reset();BlackEnd();oled::save();oled::restore();if(oled::power)UnregisterPowerSettingNotification(oled::power);

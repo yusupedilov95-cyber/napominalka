@@ -216,7 +216,7 @@ static void confirm(bool estimated=false){
 }
 // Track only windows originally on ASUS. A window property disappears on destruction,
 // so a recycled HWND cannot accidentally receive another application's placement.
-struct Saved { HWND w; DWORD pid; WINDOWPLACEMENT placement; bool opera; };
+struct Saved { HWND w; DWORD pid; WINDOWPLACEMENT placement; bool opera; unsigned retries=0; };
 static std::vector<Saved> moved;
 static const wchar_t *marker=L"StandReminder.OledMove.3.5";
 static HANDLE token=nullptr;
@@ -347,10 +347,13 @@ static bool shift(Pair p,bool manual=false){
 }
 // Manual blackout and pixel cleaning never own the same snapshot at once.
 static bool blackTransfer=false;
+static bool blackVisible(){return hBlack&&IsWindowVisible(hBlack)&&!IsIconic(hBlack);}
+static bool manualBlack(){return !blackAuto&&blackVisible();}
 // Never infer success from a pending registry entry (restart, older version or lost reply).
 static bool sentOK=false, deferredRestore=false;
+static bool submitting=false;
 static void suspendCycle(){
-    if(sentOK&&requested){
+    if((submitting||sentOK)&&requested){
         reason=SleepInterrupted;
         record(pauseReason()+L". "+pendingLine());
     }
@@ -378,11 +381,19 @@ static bool restoreWindows(HMONITOR destination){
     if(!moved.empty()){
         if(!destination)return false;
         RECT to=workspace(destination);if(IsRectEmpty(&to))return false;
-        for(const auto &s:moved)if(alive(s)){
-            if(!place(s,to,true)&&!blackReturnNormal(s,destination,to))Log(L"Windows отклонила возврат окна");
+        // Retry only rejected manual returns. Never move a restored window twice.
+        std::vector<Saved> pending;
+        for(auto &s:moved)if(alive(s)){
+            if(!place(s,to,true)&&!blackReturnNormal(s,destination,to)){
+                if(blackTransfer&&s.retries<2){
+                    ++s.retries;pending.push_back(s);continue;
+                }
+                Log(L"Windows отклонила возврат окна");
+            }
             RemovePropW(s.w,marker);
         }
-        moved.clear();
+        moved.swap(pending);
+        if(!moved.empty())return false;
     }
     return true;
 }
@@ -494,7 +505,7 @@ static bool eligible(){
     return !blackTransfer&&enabled&&connected&&lit&&!requested&&!finish&&elapsed>=interval*3600&&snooze<=time(NULL);
 }
 static bool autoAllowed(){
-    return eligible()&&automatic&&power&&stillIdle(inputStamp)&&!protectedDisplay()&&!occupied()&&!mediaForeground();
+    return eligible()&&automatic&&power&&!updBusy&&!manualBlack()&&GetTickCount64()>=quietUntil&&stillIdle(inputStamp)&&!protectedDisplay()&&!occupied()&&!mediaForeground();
 }
 static bool prepare(WPARAM wp,LPARAM lp){
     if(blackTransfer||!busy||testMode||!lit||!connected)return false;
@@ -505,6 +516,10 @@ static bool prepare(WPARAM wp,LPARAM lp){
     Pair p=screens();
     if(!p.asus||p.asus!=(HMONITOR)wp||updBusy)return false;
     if(moving&&p.count>1&&!shift(p))return false;
+    // Persist the interlock before authorizing the only DDC write. A restart
+    // between the write and Result must never silently start a second cycle.
+    submitting=true;requested=time(NULL);reason=Waiting;save();
+    if(GetCfg(L"OledRequested",0)!=(DWORD)requested)return false;
     if(blackAuto&&hBlack)ShowWindow(hBlack,SW_MINIMIZE);
     return true;
 }
@@ -545,10 +560,17 @@ static void result(Outcome r,Job job){
         return;
     }
     if(r==Sent||r==Uncertain){
-        sentOK=r==Sent;returnFailures=0;nextProbe=0;finish=now+390000;requested=time(NULL);reason=sentOK?Waiting:LostReply;save();
+        const bool interrupted=submitting&&reason==SleepInterrupted;
+        submitting=false;sentOK=r==Sent&&!interrupted;
+        returnFailures=0;nextProbe=0;finish=now+390000;
+        if(!requested)requested=time(NULL);
+        if(!interrupted)reason=sentOK?Waiting:LostReply;
+        save();
         record(wstring(job==Manual?L"Ручная очистка. ":L"Автоочистка. ")+
-               (sentOK?L"Команда отправлена":L"Нет ответа на команду, повтор заблокирован"));
+               (interrupted?pauseReason():(sentOK?L"Команда отправлена":L"Нет ответа на команду, повтор заблокирован")));
     }else{
+        // Cancelled before SetVCPFeature. A negative DDC reply is Uncertain above.
+        if(submitting){submitting=false;requested=0;reason=Unknown;save();}
         if(!restore()){preview=true;finish=now+10000;}
         quietUntil=now+120000;
         if(r==Invalid)later();
@@ -625,7 +647,6 @@ static void command(int c,bool fromShortcut=false){
     warning=0;announcing=false;
 }
 
-static bool blackVisible(){return hBlack&&IsWindowVisible(hBlack)&&!IsIconic(hBlack);}
 // Only the ordinary notice may bypass the guard for background games and video.
 static ULONGLONG outsideSince=0;
 static bool noticeBlocked(bool fullscreen){
@@ -715,6 +736,7 @@ static void tick(bool ready,bool away,bool blocked=false){
     }
     if(updBusy){delivery=L"Идёт проверка обновлений";return;}
     if(now<quietUntil){delivery=L"Пауза перед повторной проверкой";return;}
+    if(manualBlack()){delivery=L"Напоминание после закрытия чёрного экрана";return;}
     if(automatic&&power&&ready&&!gameSession()&&(!cur||cur->kind==P_OLED)){
         LASTINPUTINFO li={sizeof(li)};
         if(GetLastInputInfo(&li)&&GetTickCount()-li.dwTime>=120000&&!occupied()&&!mediaForeground()&&!protectedDisplay()){launch(CheckSound,li.dwTime);return;}
