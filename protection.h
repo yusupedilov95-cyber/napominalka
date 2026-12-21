@@ -70,6 +70,11 @@ static void tick(){
         if(blackAuto&&hBlack)ShowWindow(hBlack,SW_MINIMIZE);
         return;
     }
+    if(workout::inUse()){
+        if(cover||secondSince)reset();
+        if(blackAuto&&hBlack)ShowWindow(hBlack,SW_MINIMIZE);
+        return;
+    }
     if(!dim&&!side&&!desktop){BlackAutoCheck();return;}
     if(!oled::lit||oled::busy||oled::finish||oled::warning||oled::blackVisible()||cur){
         reset();return;

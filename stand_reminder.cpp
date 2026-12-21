@@ -36,7 +36,7 @@ static int IGNORE_MIN = 15;             // проигнорировал (был 
 static time_t sittingSince = 0;         // когда последний раз вставал (или запуск)
 static DWORD IGNORE_MS = 60000;         // через сколько исчезает неотвеченное напоминание
 
-enum Kind { P_REMIND, P_DONE, P_QUIT, P_POSDEMO, P_STATS, P_TIMER, P_QUITS, P_GAMES, P_CUSTOM, P_UPDATE, P_OLED, P_NEWS };
+enum Kind { P_REMIND, P_DONE, P_QUIT, P_POSDEMO, P_STATS, P_TIMER, P_QUITS, P_GAMES, P_CUSTOM, P_UPDATE, P_OLED, P_NEWS, P_WORKOUT };
 enum { ACT_NONE, ACT_REMIND, ACT_DONE };
 enum { T_MAIN = 1, T_ANIM, T_TOP, T_TICK, T_GAMES = 10, T_NIGHT, T_NIGHT_PREVIEW, T_UPDCHECK, T_DELOLD, T_UPDRETRY };
 enum { HIT_NONE = -1, HIT_B0 = 0, HIT_B1 = 1, HIT_B2 = 2, HIT_CLOSE = 9 };
@@ -93,7 +93,7 @@ static Popup *cur = nullptr;
 static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // напоминание ждёт, пока закроют полноэкранное приложение
-#define APP_VERSION L"3.21"
+#define APP_VERSION L"3.22"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -1245,13 +1245,13 @@ static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); r
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
     bool ok=false;
-    if(maintenance::rollback&&maintenance::version320(maintenance::previous()))
+    if(maintenance::rollback&&maintenance::version321(maintenance::previous()))
         ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
     else {
         DeleteUrlCacheEntryW(updUrl.c_str());
         ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
     }
-    if(ok&&!(maintenance::rollback?maintenance::version320(dst):maintenance::matchesFile(dst,updDigest))){
+    if(ok&&!(maintenance::rollback?maintenance::version321(dst):maintenance::matchesFile(dst,updDigest))){
         DeleteFileW(dst.c_str());ok=false;
         Log(L"Контрольная сумма обновления не совпала. Установка отменена.");
     }
@@ -1339,6 +1339,8 @@ static void RepeatLater() {
     Log(L"Окно «Пора встать» закрыто без ответа — повтор через " + std::to_wstring(IGNORE_MIN) + L" мин");
 }
 static void ShowPopup(Kind kind);
+#include "workout.h"
+static void WorkoutCommand(int cmd);
 static bool blackAuto = false;
 #include "oled.h"
 // The queue stores delivery order. The owning subsystem can still cancel or
@@ -1439,9 +1441,18 @@ static void ShowPopup(Kind kind) {
         p->glyph = G_CLOCK; p->c1 = Color(255, 0xF4, 0x72, 0xB6); p->c2 = Color(255, 0xDB, 0x27, 0x77);
         p->nb = 3; p->btn[0] = { {}, L"Через 10 минут", false }; p->btn[1] = { {}, L"Готово", true }; p->btn[2] = { {}, L"Через 1 час", false };
         break; }
+    case P_WORKOUT: {
+        const auto &s=workout::session;
+        p->label=s.title()+L"  ·  "+std::to_wstring(s.index+1)+L" / "+std::to_wstring(workout::count);
+        p->title=s.item().name;
+        p->text=(s.bySet?L"Подход "+std::to_wstring(s.set)+L" из "+std::to_wstring(s.item().sets)+L"\n":wstring())+s.target();
+        p->text2=s.bySet?L"Отметь подход, когда закончишь.":L"Выполни все подходы и нажми «Готово».";
+        p->glyph=G_PERSON;p->c1=Color(255,61,220,151);p->c2=Color(255,20,158,168);
+        p->nb=2;p->btn[0]={{},L"Открыть",false};p->btn[1]={{},L"Готово",true};break;
+    }
     case P_NEWS:
         p->title=L"Что нового в версии " APP_VERSION;
-        p->text=L"Таймер и личные напоминания скрываются при возврате в игру. Исправлены импорт статистики, переименование игр и защита от повторной очистки OLED.";
+        p->text=L"Открой «Тренировку» и выбери упражнение в плане A или B. После сигнала выполни все подходы и отметь результат, чтобы начать следующий отдых.";
         p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
         p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
     case P_OLED:
@@ -1510,6 +1521,12 @@ static void OnAction(Popup *p, int id) {
     if (kind == P_REMIND && id == HIT_B2) {      // уже постоял: засчитать и сразу отсчитывать час
         StatAddStandUp(); sittingSince = time(NULL);
         DismissAnimated(); Schedule(WORK_MIN, ACT_REMIND); return;
+    }
+    if(kind==P_WORKOUT){
+        DismissAnimated();
+        if(id==HIT_B0)WorkoutCommand(workout::Open);
+        if(id==HIT_B1)WorkoutCommand(workout::Complete);
+        return;
     }
     if(kind==P_NEWS){DismissAnimated();if(id==HIT_B1)MessageBoxW(NULL,maintenance::history,L"История изменений",MB_TOPMOST);return;}
     if (kind == P_OLED) {
@@ -1593,6 +1610,9 @@ static LRESULT CALLBACK PopupProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             Render(p);
             if (el >= 1) { KillTimer(h, T_ANIM); if (p->closing) DestroyWindow(h); }
         } else if (wp == T_TOP) {
+            if(!p->closing&&cur==p&&p->kind==P_WORKOUT&&(ShouldDefer()||oled::blackVisible())){
+                workout::session.popup=true;DismissAnimated();return 0;
+            }
             if(!p->closing&&cur==p&&!p->dragging&&(p->kind==P_TIMER||p->kind==P_CUSTOM)&&
                (ShouldDefer()||oled::blackVisible())){
                 deferVisibleNotice(*p);
@@ -2561,6 +2581,7 @@ static HMENU BuildFullMenu() {
                 AppendMenuW(tm, MF_STRING | (lastT == TIMER_MINS[i] ? MF_CHECKED : 0), M_TIMER0 + i, t.c_str());
             }
             AppendMenuW(mn, MF_POPUP, (UINT_PTR)tm, L"Таймер на другое время");
+            AppendMenuW(mn,MF_STRING,workout::Open,workout::menuLabel().c_str());
             AppendMenuW(mn, MF_SEPARATOR, 0, NULL);
             AppendMenuW(mn, MF_STRING, M_NOW, L"Напомнить сейчас");
             wstring already = L"Я уже постоял " + Min(STAND_MIN);
@@ -2724,6 +2745,7 @@ static HMENU BuildFullMenu() {
     return mn;
 }
 static void HandleCmd(HWND h, int c) {
+    if(c>=workout::Open&&c<=workout::Last){WorkoutCommand(c);return;}
     if(c>=M_PERF&&c<=M_DESKTOP){protection::toggle(c);return;}
     if(c>=maintenance::Work && c<=maintenance::Rollback){
         using namespace maintenance;
@@ -2753,9 +2775,9 @@ static void HandleCmd(HWND h, int c) {
         else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
         else if(c==Rollback){
             if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
-            if(MessageBoxW(h,L"Установить версию 3.20 и перезапустить программу? Настройки останутся в реестре. Исправления версии 3.21 будут отменены.",L"Возврат к 3.20",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(MessageBoxW(h,L"Установить версию 3.21 и перезапустить программу? Настройки останутся в реестре. Раздел тренировок станет недоступен.",L"Возврат к 3.21",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
             if(updBusy||oled::finish||oled::busy)return;
-            rollback=true;updPopupPending=false;updVersion=L"3.20";updUrl=UPDATE_RAW L"release/Napominalka-3.20.exe";UpdStartDownload();
+            rollback=true;updPopupPending=false;updVersion=L"3.21";updUrl=UPDATE_RAW L"release/Napominalka-3.21.exe";UpdStartDownload();
             if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
         }
         return;
@@ -2924,14 +2946,17 @@ enum { A_NAV = 1, A_CMD, A_MENU, A_ROW };
 struct Hit { RectF r; int act, arg; };
 static HWND hHub = NULL;
 static int hubTab = 0, hubHoverAct = 0, hubHoverArg = 0, hubPressAct = 0, hubPressArg = 0;
-static float hubScroll[6] = {}, hubContentH = 0, hubViewH = 0;
+static constexpr int workoutTab=5;
+static float hubContentH = 0, hubViewH = 0;
 static std::vector<Hit> hubHits;
 static const Color H_BG(255, 0x12, 0x15, 0x1C), H_SIDE(255, 0x0D, 0x10, 0x16), H_CARD(255, 0x1A, 0x1F, 0x2A),
                    H_TEXT(255, 0xF3, 0xF5, 0xF9), H_SUB(255, 0x9A, 0xA3, 0xB5), H_DIM(255, 0x6B, 0x72, 0x80),
                    H_G1(255, 0x3D, 0xDC, 0x97), H_G2(255, 0x14, 0x9E, 0xA8);
-enum Glyph2 { G_CHART = 10, G_BELL, G_PAD, G_GEAR, G_NO, G_HOME };
-static const wchar_t *HUB_TABS[] = { L"Главная", L"Статистика", L"Отказы", L"Напоминания", L"Игры", L"Настройки" };
-static const int HUB_GLYPH[] = { G_HOME, G_CHART, G_NO, G_BELL, G_PAD, G_GEAR };
+enum Glyph2 { G_CHART = 10, G_BELL, G_PAD, G_GEAR, G_NO, G_HOME, G_DUMBBELL };
+static const wchar_t *HUB_TABS[] = { L"Главная", L"Статистика", L"Отказы", L"Напоминания", L"Игры", L"Тренировка", L"Настройки" };
+static const int HUB_GLYPH[] = { G_HOME, G_CHART, G_NO, G_BELL, G_PAD, G_DUMBBELL, G_GEAR };
+static constexpr int tabCount=sizeof(HUB_TABS)/sizeof(HUB_TABS[0]);
+static float hubScroll[tabCount]={};
 // подменю из полного меню, по названиям пунктов
 static const wchar_t *HUB_MENU_PATH[][2] = {
     { L"Ночной режим (тёплый экран)", L"Начало вечером" }, { L"Ночной режим (тёплый экран)", L"Конец утром" },
@@ -2965,6 +2990,11 @@ static void HubIcon(Graphics &g, RectF r, int glyph, Color c) {      // мале
     SolidBrush b(c);
     auto P = [&](float x, float y) { return PointF(ox + x * k, oy + y * k); };
     switch (glyph) {
+    case G_DUMBBELL:
+        g.DrawLine(&p,P(2,12),P(22,12));
+        for(int a:{5,19})g.DrawLine(&p,P(a,8),P(a,16));
+        for(int a:{8,16})g.DrawLine(&p,P(a,5),P(a,19));
+        break;
     case G_HOME: { PointF pts[5] = { P(4, 11), P(12, 4), P(20, 11), P(20, 20), P(4, 20) }; g.DrawPolygon(&p, pts, 5); g.DrawLine(&p, P(10, 20), P(10, 14)); g.DrawLine(&p, P(10, 14), P(14, 14)); g.DrawLine(&p, P(14, 14), P(14, 20)); break; }
     case G_CHART: g.DrawLine(&p, P(6, 19), P(6, 12)); g.DrawLine(&p, P(12, 19), P(12, 6)); g.DrawLine(&p, P(18, 19), P(18, 10)); break;
     case G_NO: g.DrawEllipse(&p, ox + 4 * k, oy + 4 * k, 16 * k, 16 * k); g.DrawLine(&p, P(7, 7), P(17, 17)); break;
@@ -3111,6 +3141,7 @@ static float HubHome(const HubCtx &c, float x, float y, float w) {
     if (timerEnd) FBtn(c, f, L"Стоп таймер  " + TimerLeft(), A_CMD, M_TIMER_STOP, true, Color(255, 0xFB, 0xBF, 0x24), Color(255, 0xF9, 0x73, 0x16));
     else FBtn(c, f, L"Таймер " + std::to_wstring((int)GetCfg(L"TimerMin", 4)) + L" мин", A_CMD, M_TIMER_LAST);
     FBtn(c, f, L"Другое время…", A_MENU, HM_TIMER);
+    FBtn(c, f, L"Тренировка", A_CMD, workout::Open);
     FBtn(c, f, L"Чёрный экран", A_CMD, M_B_SHOW);
     y = f.y + S(36) + S(26);
     HCard(c, RectF(x, y, w, S(200)));
@@ -3119,6 +3150,105 @@ static float HubHome(const HubCtx &c, float x, float y, float w) {
     HBars(c, RectF(x + S(18), y + S(44), w - S(36), S(140)), v7, 7, false, H_G1, H_G2);
     return y + S(200);
 }
+// ---- тренировки ----
+static float HubWorkout(const HubCtx &c,float x,float y,float w){
+    using namespace workout;
+    const auto &s=session;
+    const auto now=GetTickCount64();
+    const Color teal(255,9,130,111),blue(255,10,108,132),amber(255,255,200,102);
+    auto label=[&](float dx,float dy,float width,float height,const wstring &text,float size,Color color,bool bold=false,StringAlignment align=StringAlignmentNear){
+        HLabel(c,RectF(x+S(dx),y+S(dy),width,S(height)),text,S(size),color,bold,align);
+    };
+    auto button=[&](float dx,float dy,float width,const wstring &text,int command,bool primary=false,float height=38){
+        HButton(c,x+S(dx),y+S(dy),text,A_CMD,command,primary,S(height),width,teal,blue);
+    };
+    if(s.phase==Phase::Choose){
+        HTitle(c,x,y,w,L"Тренировка",L"Зима   ·   Дома   ·   Разминка 5–10 минут   ·   Отдых по программе");
+        y+=S(74);
+        button(0,0,S(126),L"Тренировка A",PlanA,!s.plan);
+        button(134,0,S(126),L"Тренировка B",PlanB,s.plan);
+        float mode=w/sc-308;
+        button(mode,0,S(157),L"По упражнениям",Whole,!s.bySet);
+        button(mode+165,0,S(143),L"По подходам",Sets,s.bySet);
+        y+=S(53);
+        label(0,0,w,22,s.bySet?L"Отмечай каждый подход. После последнего сменится упражнение.":
+              L"Одна отметка за все подходы. Затем отдых перед следующим упражнением.",14,H_SUB);
+        y+=S(40);
+        HSection(c,x,y,w,L"С какого упражнения начать?");
+        label(w/sc-231,0,S(110),22,L"Отдых",13,H_SUB,true,StringAlignmentCenter);
+        y+=S(33);
+        const float row=S(62);
+        HCard(c,RectF(x,y,w,row*count));
+        for(int i=0;i<count;i++,y+=row){
+            if(y+row<c.scroll||y>c.scroll+c.view.Height)continue;
+            const auto &e=plans[s.plan][i];
+            if(i){
+                Pen line(Color(20,255,255,255),S(1));
+                c.g->DrawLine(&line,x+S(17),y-c.scroll,x+w-S(17),y-c.scroll);
+            }
+            label(12,0,S(32),62,std::to_wstring(i+1),15,H_G1,true,StringAlignmentCenter);
+            label(55,7,w-S(276),24,e.name,15,H_TEXT,true);
+            label(55,30,w-S(276),23,std::to_wstring(e.sets)+L" × "+e.reps+L"   ·   "+e.equipment,13,H_SUB);
+            label(w/sc-231,0,S(110),62,e.times(),14,H_SUB,true,StringAlignmentCenter);
+            button(w/sc-109,14,S(92),L"Начать",First+i,i==0,34);
+        }
+        return y;
+    }
+    if(s.phase==Phase::Finished){
+        HTitle(c,x,y,w,s.title()+L" завершена",L"Все выбранные упражнения выполнены. Таймер остановлен.");
+        y+=S(78);
+        HCard(c,RectF(x,y,w,S(214)));
+        Icon(*c.g,HR(c,RectF(x+S(24),y+S(26),S(60),S(60))),H_G1,H_G2,G_CHECK);
+        label(103,23,w-S(128),34,L"Готово",24,H_TEXT,true);
+        label(103,58,w-S(128),24,L"Выполнено упражнений — "+std::to_wstring(count-s.first),16,H_G1,true);
+        label(24,99,w-S(48),24,L"Следующая тренировка "+wstring(s.plan?L"A":L"B")+L" после дня отдыха.",15,H_SUB);
+        button(24,146,S(212),L"К списку упражнений",Again,true,44);
+        return y+S(214);
+    }
+    const bool doing=s.phase==Phase::Perform, paused=s.phase==Phase::Paused;
+    const Color accent=paused?amber:H_G1;
+    HTitle(c,x,y,w,s.title(),s.position());
+    button(w/sc-123,4,S(123),L"Прервать",Stop);
+    y+=S(72);
+    const float part=(w-S(5)*(count-1))/count;
+    for(int i=0;i<count;i++){
+        SolidBrush fill(i==s.index?accent:i<s.first?Color(255,40,45,57):i<s.index?H_G2:Color(255,62,71,86));
+        c.g->FillRectangle(&fill,HR(c,RectF(x+i*(part+S(5)),y,part,S(5))));
+    }
+    y+=S(26);
+    HCard(c,RectF(x,y,w,S(346)));
+    label(24,17,w-S(48),24,doing?L"ВЫПОЛНЯЙ УПРАЖНЕНИЕ":paused?L"ОТДЫХ НА ПАУЗЕ":L"ОТДЫХ ПЕРЕД УПРАЖНЕНИЕМ",13,accent,true);
+    label(24,44,w-S(48),42,s.item().name,23,H_TEXT,true);
+    label(24,90,w-S(48),32,s.target(),19,H_TEXT,true);
+    label(24,125,w-S(48),28,s.item().hint,14,H_SUB);
+    if(doing){
+        Icon(*c.g,HR(c,RectF(x+S(24),y+S(180),S(56),S(56))),H_G1,H_G2,G_PERSON);
+        label(99,177,w-S(124),29,s.bySet?L"Выполни один подход":L"Выполни все подходы",18,H_TEXT,true);
+        label(99,208,w-S(124),25,L"Время выполнения не ограничено.",14,H_SUB);
+        button(24,264,w-S(48),s.bySet?L"Подход выполнен":L"Упражнение выполнено",Complete,true,58);
+    }else{
+        label(21,157,S(225),87,s.clock(now),64,accent,true);
+        if(s.item().high){
+            label(257,159,w-S(281),24,L"Длительность отдыха",14,H_SUB);
+            for(int v=s.item().low,j=0;v<=s.item().high;v+=30,++j)
+                button(257+88*j,190,S(80),std::to_wstring(v)+L" с",Time60+(v-60)/30,s.duration(s.index)==v,36);
+        }else{
+            label(257,177,w-S(281),28,paused?L"Отсчёт приостановлен":L"После сигнала начинай",17,H_TEXT,true);
+            label(257,205,w-S(281),24,L"На выполнение — сколько нужно.",14,H_SUB);
+        }
+        SolidBrush track(Color(255,50,58,74)),bar(accent);
+        RectF rail=HR(c,RectF(x+S(24),y+S(245),w-S(48),S(4)));
+        c.g->FillRectangle(&track,rail);
+        rail.Width*=float(s.remaining(now))/s.restMs();c.g->FillRectangle(&bar,rail);
+        float half=(w-S(60))/2;
+        button(24,270,half,paused?L"Продолжить":L"Пауза",paused?Resume:Pause,paused,52);
+        button(36+half/sc,270,half,L"Начать сейчас",SkipRest,!paused,52);
+    }
+    y+=S(364);
+    label(0,0,w,28,s.next(),14,H_SUB,true);
+    return y+S(28);
+}
+
 static float HubStats(const HubCtx &c, float x, float y, float w) {
     time_t now = time(NULL); int today = (int)StatGet(DayKey(now)), total = (int)StatGet(L"Total"), steps = (int)GetCfg(L"StepsPerDay", 6500);
     HTitle(c, x, y, w, L"Статистика", L"Каждое «Да, встал» и каждый раз, когда вы отходили от компьютера");
@@ -3318,9 +3448,9 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
-    Btn(L"История изменений",L"Версии 3.3–3.21",L"Открыть",maintenance::Changes);
+    Btn(L"История изменений",L"Версии 3.3–3.22",L"Открыть",maintenance::Changes);
     Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
-    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.20…",maintenance::Rollback);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.21…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;
@@ -3342,7 +3472,7 @@ static void HubPaint(HWND h, HDC dc) {
     Text(g, L"Напоминалка", semiFont.c_str(), S(17), FontStyleRegular, H_TEXT, RectF(S(66), S(22), sw - S(70), S(20)), StringAlignmentNear, StringAlignmentNear, true);
     Text(g, L"версия " APP_VERSION, L"Segoe UI", S(12), FontStyleRegular, H_DIM, RectF(S(66), S(42), sw - S(70), S(18)), StringAlignmentNear, StringAlignmentNear, true);
     HubCtx side = { &g, RectF(0, 0, sw, (REAL)H), 0 };
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < tabCount; i++) {
         RectF r(S(12), S(88) + i * S(46), sw - S(24), S(40)); bool act = hubTab == i, hv = Hov(A_NAV, i);
         if (act || hv) { GraphicsPath p; RR(p, r, S(10)); SolidBrush b(act ? Color(30, 0x3D, 0xDC, 0x97) : Color(14, 255, 255, 255)); g.FillPath(&b, &p); }
         if (act) { SolidBrush ab(H_G1); g.FillRectangle(&ab, RectF(r.X, r.Y + S(10), S(3), r.Height - S(20))); }
@@ -3364,6 +3494,7 @@ static void HubPaint(HWND h, HDC dc) {
     case 2: endY = HubQuits(c, cx, y0, cwid); break;
     case 3: endY = HubRems(c, cx, y0, cwid); break;
     case 4: endY = HubGames(c, cx, y0, cwid); break;
+    case workoutTab: endY = HubWorkout(c, cx, y0, cwid); break;
     default: endY = HubSettings(c, cx, y0, cwid); break;
     }
     hubContentH = endY + S(32); hubViewH = (float)H;
@@ -3384,7 +3515,11 @@ static const Hit *HubHitAt(int x, int y) {
 }
 static void HubDo(const Hit &hit) {
     int act = hit.act, arg = hit.arg; RectF r = hit.r;
-    if (act == A_NAV) { hubTab = arg; HubRefresh(); return; }
+    if (act == A_NAV) {
+        if(arg==workoutTab)WorkoutCommand(workout::Open);
+        else{hubTab=arg;HubRefresh();}
+        return;
+    }
     if (act == A_CMD) { HandleCmd(hMain, arg); HubRefresh(); return; }
     if (act == A_ROW) { HMENU m = BuildFullMenu(); DestroyMenu(m); HandleCmd(hMain, arg); HubRefresh(); return; }   // свежие списки строк
     if (act == A_MENU) {
@@ -3454,6 +3589,36 @@ static void HubShow() {
     SetTimer(hHub, 1, 1000, NULL);
 }
 
+static void WorkoutCommand(int cmd){
+    using namespace workout;
+    auto &s=session;
+    if(cmd==Open){
+        hubTab=workoutTab;hubScroll[workoutTab]=0;
+        if(cur&&cur->kind==P_WORKOUT)DismissAnimated();
+        s.popup=false;
+        HubShow();return;
+    }
+    if(cmd==Stop&&s.running()&&MessageBoxW(hHub,L"Вернуться к выбору упражнений и сбросить текущую тренировку?",
+        L"Прервать тренировку?",MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)!=IDYES)return;
+    if(!s.act(cmd,GetTickCount64()))return;
+    if(cur&&cur->kind==P_WORKOUT)DismissAnimated();
+    hubScroll[workoutTab]=0;
+    if(s.phase==Phase::Rest)protection::reset();
+    if(s.phase==Phase::Finished){hubTab=workoutTab;HubShow();}
+    HubRefresh();
+}
+static bool WorkoutNotice(){
+    auto &s=workout::session;
+    if(s.phase!=workout::Phase::Perform||(!s.signal&&!s.popup))return false;
+    // One signal per rest, including when the exercise page is already visible.
+    bool sounded=s.signal;
+    if(sounded){s.signal=false;Chime();}
+    if(hHub&&hubTab==workoutTab&&!IsIconic(hHub)&&GetForegroundWindow()==hHub)s.popup=false;
+    if(s.popup&&!cur&&notices.empty()){
+        s.popup=false;ShowPopup(P_WORKOUT);
+    }
+    return sounded;
+}
 static void dispatch(bool ready){
     auto pending=[](Kind k,const wstring &id=L""){
         return std::any_of(notices.begin(),notices.end(),[&](const Notice &n){return n.kind==k&&n.id==id;});
@@ -3462,8 +3627,11 @@ static void dispatch(bool ready){
     for(auto &id:remQueue)if(!pending(P_CUSTOM,id))notices.push_back({P_CUSTOM,id});
     if(pendingKind>=0&&!pending((Kind)pendingKind))notices.push_back({(Kind)pendingKind,L""});
     if(!ready||oled::busy||oled::finish||oled::announcing||oled::warning)return;
-    if(notices.empty()&&!maintenance::news&&!updPopupPending)return;
+    const bool training=workout::session.signal||workout::session.popup;
+    if(!training&&notices.empty()&&!maintenance::news&&!updPopupPending)return;
     if(oled::blackVisible())return;
+    if(training&&WorkoutNotice())return;
+    if(cur&&cur->kind==P_WORKOUT&&!notices.empty())DismissAnimated();
     if(cur&&(cur->dragging||(cur->kind!=P_STATS&&cur->kind!=P_POSDEMO&&cur->kind!=P_GAMES&&cur->kind!=P_QUITS)))return;
     while(!notices.empty()){
         Notice n=notices.front();notices.pop_front();
@@ -3591,6 +3759,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             }
         }
         if(!gsiClients.empty())expireGsi(GetTickCount64());
+        if(workout::session.phase==workout::Phase::Rest&&workout::session.tick(GetTickCount64()))HubRefresh();
         CheckAway();
         if (timerEnd) {
             if (time(NULL) >= timerEnd) {
@@ -3642,6 +3811,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             AppendMenuW(mn, MF_STRING, M_ALREADY, already.c_str());
             if (timerEnd) { wstring tl = L"Остановить таймер (" + TimerLeft() + L")"; AppendMenuW(mn, MF_STRING, M_TIMER_STOP, tl.c_str()); }
             else { wstring tq = L"Таймер на " + Min((int)GetCfg(L"TimerMin", 4)); AppendMenuW(mn, MF_STRING, M_TIMER_LAST, tq.c_str()); }
+            AppendMenuW(mn,MF_STRING,workout::Open,workout::menuLabel().c_str());
             AppendMenuW(mn, MF_STRING, M_B_SHOW, L"Чёрный экран");
             AppendMenuW(mn, MF_STRING, M_B_ALL, L"Чёрный экран на всех мониторах");
             AppendMenuW(mn,MF_POPUP,(UINT_PTR)oled::menu(),L"Уход за OLED");

@@ -5,6 +5,10 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <commdlg.h>
+#include <mmsystem.h>
+static unsigned sounds=0;
+static BOOL WINAPI fakePlaySound(LPCWSTR,HMODULE,DWORD){++sounds;return TRUE;}
+#define PlaySoundW fakePlaySound
 #include <cstdio>
 #include <string>
 static wchar_t chosen[MAX_PATH];
@@ -148,12 +152,79 @@ static bool popups(){
     DestroyWindow(hBlack);hBlack=nullptr;notices.clear();
     puts("Timer and custom notice requeue, silent return, manual blackout OK");return true;
 }
+static bool training(){
+    using namespace workout;
+    constexpr int expected[2][11]={{120,120,120,120,120,90,60,90,60,60,60},
+                                   {120,120,120,90,90,120,90,90,90,90,60}};
+    // Start at every row in both modes. Simulate late ticks and a very long set.
+    for(int plan=0;plan<2;++plan)for(bool bySet:{false,true})for(int from=0;from<count;++from){
+        Session s;ULONGLONG now=100;
+        CHECK(!s.bySet&&s.act(plan?PlanB:PlanA,now)&&s.act(bySet?Sets:Whole,now));
+        CHECK(s.act(First+from,now)&&s.first==from);
+        for(int i=from;i<count;++i){
+            int sets=bySet?plans[plan][i].sets:1;
+            for(int n=1;n<=sets;++n){
+                CHECK(s.index==i&&s.set==n&&s.phase==Phase::Rest);
+                CHECK(!s.signal&&!s.popup&&s.remaining(now)==expected[plan][i]*1000ULL);
+                CHECK(!s.act(Complete,now)&&!s.tick(s.until-1)&&s.clock(s.until-1)==L"00:01");
+                now=s.until;
+                CHECK(s.tick(now)&&s.signal&&s.phase==Phase::Perform);
+                now+=45*60000;
+                CHECK(!s.tick(now)&&s.index==i&&s.set==n&&s.phase==Phase::Perform);
+                CHECK(s.act(Complete,now)&&!s.act(Complete,now));
+            }
+        }
+        CHECK(s.phase==Phase::Finished&&!s.signal&&!s.popup&&!s.tick(now+600000));
+        CHECK(s.act(Again,now)&&s.phase==Phase::Choose);
+    }
+    Session clockTest;
+    CHECK(clockTest.act(PlanB,0)&&clockTest.act(First+1,0));
+    CHECK(clockTest.act(Time180,30000)&&clockTest.clock(30000)==L"02:30");
+    CHECK(clockTest.act(Pause,40000)&&clockTest.clock(80000)==L"02:20");
+    CHECK(clockTest.act(Time150,80000)&&clockTest.act(Resume,90000));
+    CHECK(clockTest.until==200000&&!clockTest.act(Time60,100000));
+    CHECK(clockTest.act(SkipRest,100000)&&!clockTest.signal&&clockTest.phase==Phase::Perform);
+    CHECK(clockTest.act(Stop,100001)&&!clockTest.running()&&!clockTest.tick(200000));
+    CHECK(clockTest.act(PlanA,0)&&clockTest.act(First+6,0)&&clockTest.act(Time90,1));
+    CHECK(clockTest.act(Time60,70000)&&clockTest.signal&&clockTest.phase==Phase::Perform);
+    puts("Workout A/B, 44 starts, every duration, sets, pause, range, skip and finish OK");
+
+    auto click=[](int command){
+        UpdateWindow(hHub);
+        for(const auto &hit:hubHits)if(hit.act==A_CMD&&hit.arg==command){
+            LPARAM pos=MAKELPARAM((int)hit.r.X+3,(int)hit.r.Y+3);
+            SendMessageW(hHub,WM_LBUTTONDOWN,MK_LBUTTON,pos);
+            SendMessageW(hHub,WM_LBUTTONUP,0,pos);
+            return true;
+        }
+        return false;
+    };
+    HandleCmd(hMain,Open);
+    CHECK(hHub&&hubTab==workoutTab&&click(First+3));
+    CHECK(session.index==3&&session.restMs()==120000&&session.item().sets==3&&inUse());
+    CHECK(click(Pause)&&session.phase==Phase::Paused&&click(Resume));
+    CHECK(click(SkipRest)&&click(Complete)&&session.index==4&&session.clock(GetTickCount64())==L"02:00");
+    DestroyWindow(hHub);
+    CHECK(!hHub&&session.running()&&session.tick(session.until));
+    auto prior=sounds;
+    dispatch(false);CHECK(session.signal&&!cur&&sounds==prior);
+    dispatch(true);CHECK(!session.signal&&cur&&cur->kind==P_WORKOUT&&sounds==prior+1);
+    dispatch(true);CHECK(cur&&cur->autoMs==0&&sounds==prior+1);
+    OnAction(cur,HIT_B1);CHECK(!cur&&session.index==5&&session.restMs()==90000);
+    CHECK(session.tick(session.until));dispatch(true);CHECK(cur&&cur->kind==P_WORKOUT);
+    OnAction(cur,HIT_CLOSE);CHECK(!cur&&session.index==5&&session.phase==Phase::Perform);
+    WorkoutCommand(Open);CHECK(click(Complete)&&session.index==6&&session.restMs()==60000);
+    CHECK(click(Time90)&&session.restMs()==90000&&click(Time60)&&session.restMs()==60000);
+    CHECK(session.act(Stop,GetTickCount64()));DestroyWindow(hHub);session=Session{};
+    puts("Real hub controls, exercise 4, tray, deferred signal once, close and confirm OK");
+    return true;
+}
 static bool run(){
     hInst=GetModuleHandleW(nullptr);semiFont=L"Arial";
     WNDCLASSW wc={};wc.hInstance=hInst;wc.lpfnWndProc=testProc;wc.lpszClassName=L"ReminderTest";
     CHECK(RegisterClassW(&wc));wc.lpfnWndProc=PopupProc;wc.lpszClassName=L"StandPopup";CHECK(RegisterClassW(&wc));
     hMain=CreateWindowW(L"ReminderTest",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,hInst,nullptr);
-    CHECK(hMain&&stats()&&updates()&&game()&&popups());return true;
+    CHECK(hMain&&stats()&&updates()&&game()&&popups()&&training());return true;
 }
 int main(){
     setbuf(stdout,nullptr);

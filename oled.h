@@ -505,7 +505,7 @@ static bool eligible(){
     return !blackTransfer&&enabled&&connected&&lit&&!requested&&!finish&&elapsed>=interval*3600&&snooze<=time(NULL);
 }
 static bool autoAllowed(){
-    return eligible()&&automatic&&power&&!updBusy&&!manualBlack()&&GetTickCount64()>=quietUntil&&stillIdle(inputStamp)&&!protectedDisplay()&&!occupied()&&!mediaForeground();
+    return eligible()&&automatic&&power&&!workout::inUse()&&!updBusy&&!manualBlack()&&GetTickCount64()>=quietUntil&&stillIdle(inputStamp)&&!protectedDisplay()&&!occupied()&&!mediaForeground();
 }
 static bool prepare(WPARAM wp,LPARAM lp){
     if(blackTransfer||!busy||testMode||!lit||!connected)return false;
@@ -737,6 +737,7 @@ static void tick(bool ready,bool away,bool blocked=false){
     if(updBusy){delivery=L"Идёт проверка обновлений";return;}
     if(now<quietUntil){delivery=L"Пауза перед повторной проверкой";return;}
     if(manualBlack()){delivery=L"Напоминание после закрытия чёрного экрана";return;}
+    if(workout::inUse()){delivery=L"Пауза на время тренировки";return;}
     if(automatic&&power&&ready&&!gameSession()&&(!cur||cur->kind==P_OLED)){
         LASTINPUTINFO li={sizeof(li)};
         if(GetLastInputInfo(&li)&&GetTickCount()-li.dwTime>=120000&&!occupied()&&!mediaForeground()&&!protectedDisplay()){launch(CheckSound,li.dwTime);return;}
