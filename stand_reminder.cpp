@@ -93,7 +93,7 @@ static Popup *cur = nullptr;
 static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // напоминание ждёт, пока закроют полноэкранное приложение
-#define APP_VERSION L"3.19"
+#define APP_VERSION L"3.20"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -1122,13 +1122,13 @@ static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); r
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
     bool ok=false;
-    if(maintenance::rollback&&maintenance::version318(maintenance::previous()))
+    if(maintenance::rollback&&maintenance::version319(maintenance::previous()))
         ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
     else {
         DeleteUrlCacheEntryW(updUrl.c_str());
         ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
     }
-    if(maintenance::rollback&&ok&&!maintenance::version318(dst)){DeleteFileW(dst.c_str());ok=false;}
+    if(maintenance::rollback&&ok&&!maintenance::version319(dst)){DeleteFileW(dst.c_str());ok=false;}
     if (ok) {                                       // проверка: это exe и он не обрезан
         HANDLE f = CreateFileW(dst.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         char mz[2] = {}; DWORD n = 0; LARGE_INTEGER sz = {};
@@ -1306,7 +1306,7 @@ static void ShowPopup(Kind kind) {
         break; }
     case P_NEWS:
         p->title=L"Что нового в версии " APP_VERSION;
-        p->text=L"Луна оставляет распознанные игры на основном экране. Кнопка очистки OLED запускает её сразу. Экран погаснет примерно на 6 минут.";
+        p->text=L"Напоминание об очистке OLED повторяется каждые 10 минут. Если вы пропустили его, пока были вдали от ПК, оно вернётся после перерыва.";
         p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
         p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
     case P_OLED:
@@ -1316,7 +1316,7 @@ static void ShowPopup(Kind kind) {
             L"ASUS XG27AQDPG работает около " + HM(oled::elapsed) + L". Очистка займёт примерно 6 минут.";
         p->glyph = G_CLOCK; p->c1 = Color(255, 0x38, 0xBD, 0xF8); p->c2 = Color(255, 0x25, 0x63, 0xEB);
         p->nb = oled::warning ? 1 : oled::requested ? 2 : 3;
-        p->btn[0] = { {}, L"Через 30 минут", false };
+        p->btn[0] = { {}, (oled::warning||oled::requested)?L"Через 30 минут":L"Через 10 минут", false };
         p->btn[1] = { {}, oled::requested ? L"Результат" : L"Очистить", true };
         p->btn[2] = { {}, L"Уже выполнено", false };
         break;
@@ -1379,7 +1379,7 @@ static void OnAction(Popup *p, int id) {
     if(kind==P_NEWS){DismissAnimated();if(id==HIT_B1)MessageBoxW(NULL,maintenance::history,L"История изменений",MB_TOPMOST);return;}
     if (kind == P_OLED) {
         DismissAnimated();
-        oled::lastNotice=GetTickCount64();
+        oled::missedNotice=false;oled::lastNotice=GetTickCount64();
         if (id==HIT_B1 || id==HIT_B2) oled::command(oled::requested||id==HIT_B2?oled::Done:oled::Start);
         else if(!oled::requested)oled::command(oled::Later);
         return;
@@ -1484,6 +1484,10 @@ static LRESULT CALLBACK PopupProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             if (GetTickCount() - p->shownAt >= p->autoMs) {
                 KillTimer(h, T_TICK);
                 if (cur == p) {
+                    if(p->kind==P_OLED&&!oled::warning&&!oled::requested){
+                        LASTINPUTINFO input={sizeof(input)};
+                        oled::missedNotice=GetLastInputInfo(&input)&&GetTickCount()-input.dwTime>=p->autoMs;
+                    }
                     DismissAnimated();
                     if (p->kind == P_REMIND) RepeatLater();
                     if (p->kind == P_QUIT && dueAction == ACT_NONE && pendingKind < 0) Schedule(SNOOZE_MIN, ACT_REMIND);   // окно «Выключить?» без ответа
@@ -1704,6 +1708,15 @@ static void BlackEnd(){
     if(!oled::blackTransfer)return;
     if(!oled::restoreWindows(BlackPrimary()))return;
     oled::blackTransfer=false;
+    oled::delivery=L"";
+}
+static void RetryBlackReturn(){
+    static ULONGLONG retryAt=0;
+    if(!oled::blackTransfer||oled::blackVisible()){retryAt=0;return;}
+    ULONGLONG now=GetTickCount64();
+    if(now<retryAt)return;
+    retryAt=now+5000;
+    BlackEnd();
 }
 static void BlackCover(HWND h) {
     if(blackBoth){
@@ -1974,6 +1987,7 @@ static void CheckAway() {
         }
     } else if (idle < 3) {                                           // вернулся
         away = false;
+        oled::returnedToDesk();
         Log(L"Вернулся к компьютеру — новый отсчёт " + std::to_wstring(WORK_MIN) + L" мин");
         if (CountAway() && lastCountAt < awayLastInput - 90) StatAddStandUp();   // не считать дважды после «Да, встал»
         if (dueAction != ACT_DONE) { sittingSince = time(NULL); Schedule(WORK_MIN, ACT_REMIND); }
@@ -2515,9 +2529,9 @@ static void HandleCmd(HWND h, int c) {
         else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
         else if(c==Rollback){
             if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
-            if(MessageBoxW(h,L"Установить версию 3.18 и перезапустить программу? Настройки останутся в реестре. При включении чёрного экрана игры снова могут переноситься.",L"Возврат к 3.18",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(MessageBoxW(h,L"Установить версию 3.19 и перезапустить программу? Настройки останутся в реестре. Напоминание OLED снова будет повторяться через 30 минут.",L"Возврат к 3.19",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
             if(updBusy||oled::finish||oled::busy)return;
-            rollback=true;updPopupPending=false;updVersion=L"3.18";updUrl=UPDATE_RAW L"release/Napominalka-3.18.exe";UpdStartDownload();
+            rollback=true;updPopupPending=false;updVersion=L"3.19";updUrl=UPDATE_RAW L"release/Napominalka-3.19.exe";UpdStartDownload();
             if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
         }
         return;
@@ -3077,9 +3091,9 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
-    Btn(L"История изменений",L"Версии 3.3–3.19",L"Открыть",maintenance::Changes);
+    Btn(L"История изменений",L"Версии 3.3–3.20",L"Открыть",maintenance::Changes);
     Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
-    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.18…",maintenance::Rollback);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.19…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;
@@ -3372,6 +3386,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             const bool blocked = ShouldDefer();
             const bool ready = StandPopupReady(blocked, GetTickCount64());
             dispatch(ready);
+            RetryBlackReturn();
             oled::tick(ready,away,blocked);
             static bool deferLogged = false;
             if (pendingKind < 0) deferLogged = false;

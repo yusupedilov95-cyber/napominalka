@@ -93,6 +93,15 @@ static Reason reason=Unknown;
 static DWORD lastKind=0; // 0 legacy, 1 user mark, 2 estimated return
 static time_t lastCycle=0;
 static const wchar_t *delivery=L"";
+static constexpr unsigned repeatSeconds=10*60;
+static constexpr ULONGLONG repeatMs=repeatSeconds*1000ULL;
+static ULONGLONG lastNotice=0;
+static bool missedNotice=false;
+static bool repeatDue(ULONGLONG now){return !lastNotice||now-lastNotice>=repeatMs;}
+static void returnedToDesk(){
+    if(missedNotice&&!requested&&!finish&&snooze<=time(NULL))lastNotice=0;
+    missedNotice=false;
+}
 static void record(const wstring &event){
     Log(L"OLED: "+event);
     if(!testMode)AppendLog(LogPath(true),event);
@@ -185,17 +194,21 @@ static wstring status(){
     if(busy)return L"Проверка перед запуском";
     if(snooze>time(NULL))return L"Напоминание отложено до "+Clock(snooze);
     if(elapsed<interval*3600)return L"Идёт отсчёт времени работы экрана";
-    return *delivery?delivery:L"Срок наступил · пора очистить пиксели";
+    if(*delivery)return delivery;
+    ULONGLONG now=GetTickCount64();
+    if(!repeatDue(now))return L"Повтор через "+std::to_wstring((repeatMs-(now-lastNotice)+59999)/60000)+L" мин";
+    return L"Срок наступил · пора очистить пиксели";
 }
 static void note(const wstring &s){MessageBoxW(NULL,s.c_str(),caption,MB_OK|MB_TOPMOST);}
 static bool ask(const wstring &s){
     return MessageBoxW(NULL,s.c_str(),caption,MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2|MB_TOPMOST)==IDYES;
 }
-static void later(){snooze=time(NULL)+1800;save();record(L"Напоминание отложено до "+stamp(snooze));}
+static void later(unsigned seconds=1800){missedNotice=false;snooze=time(NULL)+seconds;save();record(L"Напоминание отложено до "+stamp(snooze));}
 static void confirm(bool estimated=false){
     last=time(NULL);lastCycle=requested?requested:last;
     lastKind=estimated?2:1;
     SetCfg(L"OledLastCycle",(DWORD)lastCycle);SetCfg(L"OledLastKind",lastKind);SetCfg(L"OledLastReset",(DWORD)last);
+    lastNotice=0;missedNotice=false;
     requested=0;reason=Unknown;elapsed=0;snooze=0;previous=0;delivery=L"";
     SetCfg(L"OledConfirmed",(DWORD)last);save();
     record((estimated?L"ASUS отвечает, очистка зачтена по оценке. ":L"Очистка отмечена пользователем. ")+
@@ -380,7 +393,7 @@ static bool restore(){
 
 // A return probe only reads the panel after the waiting period.
 constexpr UINT Prepare=WM_APP+31,Result=WM_APP+32;
-static ULONGLONG warning=0, quietUntil=0, lastNotice=0;
+static ULONGLONG warning=0, quietUntil=0;
 static bool checkingReturn=false, autoJob=false, announcing=false;
 static DWORD inputStamp=0;
 static bool mediaExe(const wstring &exe){
@@ -583,7 +596,7 @@ static void command(int c,bool fromShortcut=false){
             SetCfg(L"OledAuto",automatic);
         }
         if(c>=Interval&&c<Shortcut){interval=hours[c-Interval];SetCfg(L"OledHours",interval);}
-        if(c==Later)later();
+        if(c==Later)later(warning?1800:repeatSeconds);
         if(c==Done){
             int answer=MessageBoxW(nullptr,requested?
                 L"Очистка завершилась и счётчик ASUS увеличился?\n\n«Да» — начать отсчёт заново.\n«Нет» — оставить накопленное время и отложить на 30 минут.\n«Отмена» — проверить позже.":
@@ -662,7 +675,7 @@ static void tick(bool ready,bool away,bool blocked=false){
         static DWORD ms=0;ms+=(DWORD)delta;
         if(ms>=1000){DWORD before=elapsed;elapsed+=ms/1000;ms%=1000;if(elapsed/60!=before/60)save();}
     }
-    if(blackTransfer)delivery=L"Ждём возврата окон с чёрного экрана";
+    if(blackTransfer)delivery=blackVisible()?L"Напоминание после закрытия чёрного экрана":L"Ждём возврата окон с чёрного экрана";
     if(busy||announcing||blackTransfer)return;
     if(finish){
         if(now<finish||now<nextProbe)return;
@@ -707,11 +720,12 @@ static void tick(bool ready,bool away,bool blocked=false){
         if(GetLastInputInfo(&li)&&GetTickCount()-li.dwTime>=120000&&!occupied()&&!mediaForeground()&&!protectedDisplay()){launch(CheckSound,li.dwTime);return;}
     }
     if(cur)delivery=cur->kind==P_OLED?L"Открыто напоминание об очистке":L"Ждём закрытия другого уведомления";
-    else if(blackVisible())delivery=L"Включён чёрный экран";
+    else if(blackVisible())delivery=L"Напоминание после закрытия чёрного экрана";
     else if(away)delivery=L"Напоминание ждёт возвращения к ПК";
-    else if(lastNotice&&now-lastNotice<1800000)delivery=L"Напоминание уже показано";
-    if(!cur&&!away&&!blackVisible()&&(!lastNotice||now-lastNotice>=1800000)){
-        lastNotice=now;ShowPopup(P_OLED);
+    else if(repeatDue(now)){
+        missedNotice=false;lastNotice=now;
+        ShowPopup(P_OLED);
+        delivery=L"Открыто напоминание об очистке";
     }
 }
 static HMENU menu(){
