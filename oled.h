@@ -210,16 +210,38 @@ static HANDLE token=nullptr;
 static RECT original={};
 static HMONITOR source;
 static unsigned skipped=0;
-static bool operaProcess(DWORD pid){
-    HANDLE pr=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+// Resolve each eligible window during the manual snapshot only. Never move
+// a protected process if Windows won't let us identify its executable.
+static bool keepOnPrimary(const wstring &path){
+    if(path.empty())return true;
+    const wchar_t *exe=path.c_str()+(path.find_last_of(L"\\/")+1);
+    return gameName(exe)||knownGames.count(path)||
+        path.find(L"\\steamapps\\common\\")!=wstring::npos||
+        path.find(L"\\xboxgames\\")!=wstring::npos||
+        path.find(L"\\gog games\\")!=wstring::npos||
+        path.find(L"\\gog galaxy\\games\\")!=wstring::npos||
+        (path.find(L"\\epic games\\")!=wstring::npos&&!NeverAGame(path))||
+        path==fsCandidate;
+}
+static bool manualCandidate(Saved &s,LONG_PTR style){
+    HANDLE pr=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,s.pid);
     if(!pr)return false;
-    wchar_t path[1024];DWORD n=1024;
-    bool ok=QueryFullProcessImageNameW(pr,0,path,&n)!=FALSE;
+    wchar_t buf[1024];DWORD n=1024;
+    bool ok=QueryFullProcessImageNameW(pr,0,buf,&n)!=FALSE;
     CloseHandle(pr);
     if(!ok)return false;
-    const wchar_t *exe=wcsrchr(path,L'\\');
-    exe=exe?exe+1:path;
-    return !_wcsicmp(exe,L"opera.exe")||!_wcsicmp(exe,L"opera_gx.exe");
+    wstring path=Lower(buf);
+    if(keepOnPrimary(path))return false;
+    // Protect a newly launched borderless game before the first statistics poll.
+    if(!(style&WS_CAPTION)&&!IsIconic(s.w)&&!ignoredExe.count(path)&&!NeverAGame(path)){
+        MONITORINFO mi={sizeof(mi)};RECT r;
+        if(GetMonitorInfoW(source,&mi)&&GetWindowRect(s.w,&r)&&
+           r.left<=mi.rcMonitor.left&&r.top<=mi.rcMonitor.top&&
+           r.right>=mi.rcMonitor.right&&r.bottom>=mi.rcMonitor.bottom)return false;
+    }
+    auto exe=path.substr(path.find_last_of(L"\\/")+1);
+    s.opera=exe==L"opera.exe"||exe==L"opera_gx.exe";
+    return true;
 }
 static BOOL CALLBACK collect(HWND w,LPARAM manual){
     if(!IsWindowVisible(w)||w==GetShellWindow()||
@@ -236,7 +258,7 @@ static BOOL CALLBACK collect(HWND w,LPARAM manual){
     if(SUCCEEDED(DwmGetWindowAttribute(w,DWMWA_CLOAKED,&cloaked,sizeof cloaked))&&cloaked)return TRUE;
     Saved s={};s.w=w;s.placement.length=sizeof(WINDOWPLACEMENT);
     GetWindowThreadProcessId(w,&s.pid);
-    s.opera=manual&&operaProcess(s.pid);
+    if(manual&&!manualCandidate(s,style))return TRUE;
     if(GetWindowPlacement(w,&s.placement)&&SetPropW(w,marker,token))moved.push_back(s);
     else {
         DWORD err=GetLastError();++skipped;
@@ -298,6 +320,7 @@ static bool shift(Pair p,bool manual=false){
     if(IsRectEmpty(&original)||IsRectEmpty(&dest))return false;
     token=(HANDLE)(ULONG_PTR)(GetTickCount64()|1);
     skipped=0;
+    if(manual&&!gamesLoaded)LoadGameLists();
     EnumWindows(collect,manual);
     unsigned rejected=0;
     for(const auto &s:moved){
@@ -526,7 +549,7 @@ static void result(Outcome r,Job job){
 static void blockedStart(const wstring &message){
     record(L"Ручная очистка не запущена. "+message);note(message);
 }
-static void command(int c){
+static void command(int c,bool fromShortcut=false){
     if(c==History){
         wstring path=LogPath(true);
         if(GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES){
@@ -581,7 +604,7 @@ static void command(int c){
             else if(!connected)blockedStart(L"Windows не обнаружила отдельный XG27AQDPG через DisplayPort. Проверьте подключение и вход монитора. При двух экранах выберите «Расширить» в Win + P.");
             else if(!lit)blockedStart(L"Windows сообщает, что экран выключен. Включите дисплей и повторите запуск.");
             else if(updBusy)blockedStart(L"Дождитесь окончания проверки или установки обновления.");
-            else if(ask(L"Запустить очистку пикселей ASUS XG27AQDPG?\n\nЭкран погаснет примерно на 6 минут. Игра продолжится. Полноэкранное окно может остаться на погасшем мониторе.\n\nНе отключайте питание. Команда проверена на одном экземпляре этой модели.")){
+            else if(!fromShortcut||ask(L"Запустить очистку пикселей ASUS XG27AQDPG?\n\nЭкран погаснет примерно на 6 минут. Игра продолжится. Полноэкранное окно может остаться на погасшем мониторе.\n\nНе отключайте питание. Команда проверена на одном экземпляре этой модели.")){
                 launch(Manual);
             }else {record(L"Ручной запуск отменён");later();}
         }
@@ -701,7 +724,7 @@ static HMENU menu(){
     AppendMenuW(m,MF_SEPARATOR,0,nullptr);
     if(finish){if(preview||!moved.empty())AppendMenuW(m,MF_STRING,Restore,L"Вернуть окна сейчас");return m;}
     if(requested)AppendMenuW(m,MF_STRING,Done,L"Подтвердить результат…");
-    else AppendMenuW(m,MF_STRING,Start,L"Начать очистку…");
+    else AppendMenuW(m,MF_STRING,Start,L"Начать очистку (≈ 6 мин)");
     AppendMenuW(m,MF_STRING|(shortcut?MF_CHECKED:0),Shortcut,L"Ctrl + Alt + O для ручной очистки");
     AppendMenuW(m,MF_STRING|(enabled?MF_CHECKED:0),Toggle,L"Напоминать об очистке");
     HMENU choices=CreatePopupMenu();

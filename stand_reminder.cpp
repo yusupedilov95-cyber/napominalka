@@ -38,7 +38,7 @@ static DWORD IGNORE_MS = 60000;         // через сколько исчез�
 
 enum Kind { P_REMIND, P_DONE, P_QUIT, P_POSDEMO, P_STATS, P_TIMER, P_QUITS, P_GAMES, P_CUSTOM, P_UPDATE, P_OLED, P_NEWS };
 enum { ACT_NONE, ACT_REMIND, ACT_DONE };
-enum { T_MAIN = 1, T_ANIM, T_TOP, T_TICK, T_GAMES = 10, T_NIGHT, T_NIGHT_PREVIEW, T_UPDCHECK, T_DELOLD };
+enum { T_MAIN = 1, T_ANIM, T_TOP, T_TICK, T_GAMES = 10, T_NIGHT, T_NIGHT_PREVIEW, T_UPDCHECK, T_DELOLD, T_UPDRETRY };
 enum { HIT_NONE = -1, HIT_B0 = 0, HIT_B1 = 1, HIT_B2 = 2, HIT_CLOSE = 9 };
 #define WM_TRAY (WM_APP + 1)
 #define WM_GSI (WM_APP + 2)
@@ -93,7 +93,7 @@ static Popup *cur = nullptr;
 static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // напоминание ждёт, пока закроют полноэкранное приложение
-#define APP_VERSION L"3.18"
+#define APP_VERSION L"3.19"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -1122,13 +1122,13 @@ static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); r
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
     bool ok=false;
-    if(maintenance::rollback&&maintenance::version317(maintenance::previous()))
+    if(maintenance::rollback&&maintenance::version318(maintenance::previous()))
         ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
     else {
         DeleteUrlCacheEntryW(updUrl.c_str());
         ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
     }
-    if(maintenance::rollback&&ok&&!maintenance::version317(dst)){DeleteFileW(dst.c_str());ok=false;}
+    if(maintenance::rollback&&ok&&!maintenance::version318(dst)){DeleteFileW(dst.c_str());ok=false;}
     if (ok) {                                       // проверка: это exe и он не обрезан
         HANDLE f = CreateFileW(dst.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         char mz[2] = {}; DWORD n = 0; LARGE_INTEGER sz = {};
@@ -1145,12 +1145,44 @@ static void UpdStartDownload() {
     Log(L"Скачиваю обновление " + updVersion);
     HANDLE t = CreateThread(NULL, 0, UpdDownloadThread, NULL, 0, NULL); if (t) CloseHandle(t); else updBusy = false;
 }
+// Keep the downloaded file available for a manual update if Windows locks the running exe.
+static wstring UpdKeepDownload(const wstring &exe,const wstring &neu){
+    wstring path=exe+L".update-"+std::to_wstring(GetTickCount64())+L".exe";
+    return MoveFileW(neu.c_str(),path.c_str())?path:L"";
+}
+static void UpdLocked(const wstring &exe,const wstring &neu,DWORD error){
+    wstring file=UpdKeepDownload(exe,neu);
+    wstring msg=L"Windows не разрешила переименовать запущенную программу. Код "+std::to_wstring(error)+L".";
+    Log(msg);
+    if(file.empty()){
+        MessageBoxW(hMain,(msg+L"\n\nСтарая версия продолжает работать. Закройте программу через «Выход» и замените файл вручную.\n"+exe).c_str(),L"Напоминалка",MB_ICONWARNING|MB_TOPMOST);
+        return;
+    }
+    msg+=L"\n\nОбновление сохранено в файл\n"+file+
+         L"\n\nОткройте папку, выберите «Выход» в меню Напоминалки, затем замените старый файл новым, сохранив прежнее имя.\n\nОткрыть папку?";
+    if(MessageBoxW(hMain,msg.c_str(),L"Напоминалка",MB_YESNO|MB_ICONWARNING|MB_TOPMOST)==IDYES){
+        wstring args=L"/select,\""+file+L"\"";
+        wchar_t dir[MAX_PATH]={};
+        if(GetWindowsDirectoryW(dir,MAX_PATH))
+            ShellExecuteW(hMain,L"open",(wstring(dir)+L"\\explorer.exe").c_str(),args.c_str(),NULL,SW_SHOWNORMAL);
+    }
+}
+static unsigned updAttempts=0;
 static void UpdInstall() {                      // заменить себя новым файлом и перезапуститься
     wstring exe = ExePath(), neu = exe + L".new", old = exe + L".old";
     DeleteFileW(old.c_str());
     if (!MoveFileExW(exe.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        MessageBoxW(hMain, L"Не получилось заменить файл программы (нет прав на папку?). Обновите вручную.", L"Напоминалка", MB_ICONWARNING | MB_TOPMOST);
-        DeleteFileW(neu.c_str()); return;
+        DWORD error=GetLastError();
+        // Sync clients and scanners sometimes hold the file for a few seconds.
+        if((error==ERROR_ACCESS_DENIED||error==ERROR_SHARING_VIOLATION||error==ERROR_LOCK_VIOLATION)&&
+           updAttempts<3&&SetTimer(hMain,T_UPDRETRY,750u<<updAttempts,nullptr)){
+            ++updAttempts;
+            updBusy=true;
+            Log(L"Обновление: повтор переименования, код "+std::to_wstring(error));
+            return;
+        }
+        UpdLocked(exe,neu,error);
+        return;
     }
     if (!MoveFileExW(neu.c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         MoveFileExW(old.c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING);   // вернуть как было
@@ -1274,7 +1306,7 @@ static void ShowPopup(Kind kind) {
         break; }
     case P_NEWS:
         p->title=L"Что нового в версии " APP_VERSION;
-        p->text=L"При клике по луне развёрнутая Opera занимает рабочую область второго экрана. Результат переноса можно посмотреть в журнале.";
+        p->text=L"Луна оставляет распознанные игры на основном экране. Кнопка очистки OLED запускает её сразу. Экран погаснет примерно на 6 минут.";
         p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
         p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
     case P_OLED:
@@ -2483,9 +2515,9 @@ static void HandleCmd(HWND h, int c) {
         else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
         else if(c==Rollback){
             if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
-            if(MessageBoxW(h,L"Установить версию 3.17 и перезапустить программу? Настройки останутся в реестре. Перенесённое окно может оказаться за другими окнами.",L"Возврат к 3.17",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(MessageBoxW(h,L"Установить версию 3.18 и перезапустить программу? Настройки останутся в реестре. При включении чёрного экрана игры снова могут переноситься.",L"Возврат к 3.18",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
             if(updBusy||oled::finish||oled::busy)return;
-            rollback=true;updPopupPending=false;updVersion=L"3.17";updUrl=UPDATE_RAW L"release/Napominalka-3.17.exe";UpdStartDownload();
+            rollback=true;updPopupPending=false;updVersion=L"3.18";updUrl=UPDATE_RAW L"release/Napominalka-3.18.exe";UpdStartDownload();
             if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
         }
         return;
@@ -3032,11 +3064,11 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Проверить перенос",L"На 10 секунд без очистки",L"Проверить",oled::Preview);
     if(oled::finish){if(oled::preview||!oled::moved.empty())Btn(L"Перенос окон",L"Если экран уже включён",L"Вернуть окна",oled::Restore);}
     else if(oled::requested)Btn(L"Результат очистки",L"Проверьте счётчик ASUS",L"Подтвердить…",oled::Done);
-    else Btn(L"Очистка пикселей",L"Экран погаснет примерно на 6 минут",L"Очистить…",oled::Start);
+    else Btn(L"Очистка пикселей",L"Экран погаснет примерно на 6 минут",L"Очистить",oled::Start);
     y += S(10); HSection(c, x, y, w, L"Чёрный экран (OLED)"); y += S(30);
     for(int id=M_PERF;id<=M_DESKTOP;++id)
         Toggle(protection::labels[id-M_PERF],protection::tips[id-M_PERF],protection::on(id),id);
-    Toggle(L"Переносить окна на второй монитор",L"При ручном включении. Возврат при сворачивании",GetCfg(L"BlackMove",1)!=0,M_B_MOVE);
+    Toggle(L"Переносить окна на второй монитор",L"Кроме распознанных игр. Возврат при сворачивании",GetCfg(L"BlackMove",1)!=0,M_B_MOVE);
     Toggle(L"Иконка на панели задач при запуске", L"", GetCfg(L"BlackOnStart", 1) != 0, M_B_START);
     if(!protection::dim) { int bi = (int)GetCfg(L"AutoBlackMin", 1); Drop(L"Включать сам", L"Если не трогать мышь и клавиатуру", bi ? L"Через " + std::to_wstring(bi) + L" мин" : wstring(L"Не включать"), HM_BLACK); }
     y += S(10); HSection(c, x, y, w, L"Прочее"); y += S(30);
@@ -3045,9 +3077,9 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
-    Btn(L"История изменений",L"Версии 3.3–3.18",L"Открыть",maintenance::Changes);
+    Btn(L"История изменений",L"Версии 3.3–3.19",L"Открыть",maintenance::Changes);
     Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
-    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.17…",maintenance::Rollback);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.18…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;
@@ -3225,8 +3257,10 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
     case WM_HOTKEY:
         if(wp==oled::shortcutId){
-            if(oled::shortcut&&!oled::warning&&!oled::finish&&!oled::requested)
-                HandleCmd(h,oled::Start);
+            if(oled::shortcut&&!oled::warning&&!oled::finish&&!oled::requested){
+                if(cur&&cur->kind==P_OLED)DismissAnimated();
+                oled::command(oled::Start,true);
+            }
             return 0;
         }
         if(!maintenance::shortcuts||oled::busy||oled::warning)return 0;
@@ -3278,12 +3312,19 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             DeleteFileW((ExePath()+L".new").c_str());Log(L"Обновление отложено до окончания очистки");
         }else if (wp) UpdInstall();
         else { Log(L"Обновление не скачалось"); MessageBoxW(h, L"Не получилось скачать обновление. Попробуйте позже.", L"Напоминалка", MB_ICONWARNING | MB_TOPMOST); }
+        if(updAttempts&&updBusy)return 0;
+        updAttempts=0;
         if(maintenance::rollback){maintenance::rollback=false;updVersion.clear();updUrl.clear();}
         return 0;
     case WM_GSI:
         if (WSAGETSELECTEVENT(lp) == FD_ACCEPT) GsiAccept(h);
         return 0;
     case WM_TIMER:
+        if(wp==T_UPDRETRY){
+            KillTimer(h,T_UPDRETRY);
+            if(updAttempts&&updBusy)SendMessageW(h,WM_UPDDOWNLOADED,TRUE,0);
+            return 0;
+        }
         if (wp == T_GAMES) {
             GamePoll();
             static wstring savedDay;
