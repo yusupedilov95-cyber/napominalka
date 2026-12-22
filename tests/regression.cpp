@@ -81,6 +81,8 @@ static bool updates(){
     CHECK(parseUpdate(manifest,info)&&info.version==APP_VERSION);
     CHECK(maintenance::matchesFile(L"release\\Napominalka.exe",info.digest));
     CHECK(maintenance::matchesFile(L"release\\Napominalka-"+info.version+L".exe",info.digest));
+    CHECK(maintenance::version322(L"release\\Napominalka-3.22.exe"));
+    CHECK(!maintenance::version322(L"release\\Napominalka.exe"));
     CHECK(!maintenance::matchesFile(chosen,info.digest));
     info.digest[0]=info.digest[0]=='f'?'0':'f';
     CHECK(!maintenance::matchesFile(L"release\\Napominalka.exe",info.digest));
@@ -151,6 +153,74 @@ static bool popups(){
     CHECK(!cur&&notices.size()==1&&notices.front().minutes==11);
     DestroyWindow(hBlack);hBlack=nullptr;notices.clear();
     puts("Timer and custom notice requeue, silent return, manual blackout OK");return true;
+}
+static bool browserBreaks(){
+    for(auto name:{L"Opera.exe",L"opera_gx.exe",L"CHROME.EXE",L"msedge.exe",L"firefox.exe",
+                   L"brave.exe",L"vivaldi.exe",L"browser.exe",L"yandex.exe"})CHECK(BrowserExe(name));
+    for(auto name:{L"dota2.exe",L"TslGame.exe",L"notopera.exe",L"opera.exe.bak",L"vlc.exe",L"?"})
+        CHECK(!BrowserExe(name));
+    PopupDelay breaks,other;
+    CHECK(breaks.ready(false,1)&&!other.ready(true,1));
+    CHECK(!breaks.ready(true,2)&&!breaks.ready(false,10)&&!breaks.ready(false,5009));
+    CHECK(!breaks.ready(true,5010)&&!breaks.ready(false,5020)&&breaks.ready(false,10020));
+    CHECK(!other.ready(true,10020)&&!other.ready(false,10021)&&other.ready(false,15021));
+    gsiLast=GetTickCount();gsiInMatch=true;CHECK(ShouldDefer()&&StandBlocked(true));
+    gsiLast=0;gsiInMatch=false;
+    SetVoice(false);
+    unsigned start=sounds;
+    timerPending=true;pendingMinutes=13;pendingKind=P_DONE;
+    dispatch(false);CHECK(!cur&&notices.size()==2&&sounds==start);
+    // The stand deadline supersedes a stale return notice, behind another timer.
+    pendingKind=P_REMIND;oled::busy=true;dispatch(false,true);oled::busy=false;
+    CHECK(!cur&&sounds==start);
+    dispatch(false,true);CHECK(cur&&cur->kind==P_REMIND&&pendingKind<0&&sounds==start+1);
+    dispatch(false,true);CHECK(cur&&cur->kind==P_REMIND&&sounds==start+1);
+    DestroyWindow(cur->hwnd);
+    pendingKind=P_DONE;dispatch(false,true);CHECK(cur&&cur->kind==P_DONE&&sounds==start+2);
+    DestroyWindow(cur->hwnd);dispatch(false,true);
+    CHECK(!cur&&notices.size()==1&&notices.front().kind==P_TIMER);
+    dispatch(true);CHECK(cur&&cur->kind==P_TIMER&&timerFiredMin==13&&notices.empty());
+    DestroyWindow(cur->hwnd);
+    puts("Browsers, match priority, Alt+Tab grace, isolated queue and single sound OK");return true;
+}
+static bool oledClock(){
+    using namespace oled;
+    RECT panel={0,0,1920,1080},left={-1280,0,0,720},both={-1280,0,1920,1080};
+    CHECK(coversPanel(panel,panel)&&coversPanel(both,panel)&&coversPanel(both,left));
+    CHECK(!coversPanel(left,panel)&&!coversPanel(panel,left)&&!coversPanel(both,RECT{}));
+    CHECK(!coversPanel(RECT{0,0,1920,1079},panel));
+    enabled=lit=connected=true;automatic=false;
+    elapsed=25800;interval=8;previous=1000;
+    auto savedDue=dueAt,savedSince=sittingSince;
+    accountTime(1450);
+    blackPaused=true;
+    for(ULONGLONG t=2450;t<=7201450;t+=1000)accountTime(t);
+    CHECK(elapsed==25800&&remaining().find(L"50 мин")!=wstring::npos);
+    CHECK(status().find(L"чёрный экран")!=wstring::npos);
+    blackPaused=false;accountTime(7202000);CHECK(elapsed==25801);
+    CHECK(dueAt==savedDue&&sittingSince==savedSince);
+    lit=false;accountTime(7203000);lit=true;accountTime(7213000);CHECK(elapsed==25801);
+    accountTime(7214000);CHECK(elapsed==25802);
+    // Exercise actual manual opening, taskbar minimization, both screens and destruction.
+    POINT cursor{};CHECK(GetCursorPos(&cursor));
+    auto screen=MonitorFromPoint(cursor,MONITOR_DEFAULTTOPRIMARY);
+    rememberPanel(screen);SetCfg(L"BlackMove",0);
+    BlackCreate(false);CHECK(hBlack&&!blackPaused);
+    BlackCreate(true);CHECK(blackPaused&&!blackBoth&&!blackTransfer);
+    RECT original=panelBounds;
+    OffsetRect(&panelBounds,original.right-original.left,0);
+    syncBlackPause();CHECK(!blackPaused);
+    rememberPanel(screen);CHECK(blackPaused);
+    ShowWindow(hBlack,SW_MINIMIZE);CHECK(!blackPaused);
+    blackAuto=true;ShowWindow(hBlack,SW_RESTORE);CHECK(!blackPaused);
+    ShowWindow(hBlack,SW_MINIMIZE);CHECK(!blackAuto&&!blackPaused);
+    BlackCreate(true,true);CHECK(blackPaused&&GetCfg(L"OledSeconds",0)==elapsed);
+    SendMessageW(hBlack,WM_LBUTTONDOWN,0,0);CHECK(!blackPaused&&IsIconic(hBlack));
+    BlackCreate(true,true);CHECK(blackPaused);
+    DestroyWindow(hBlack);CHECK(!hBlack&&!blackPaused);
+    enabled=false;rememberPanel(nullptr);previous=elapsed=0;
+    puts("OLED 50 minutes preserved across 2 hours, coverage, pause, save, return and close OK");
+    return true;
 }
 static bool training(){
     using namespace workout;
@@ -224,7 +294,7 @@ static bool run(){
     WNDCLASSW wc={};wc.hInstance=hInst;wc.lpfnWndProc=testProc;wc.lpszClassName=L"ReminderTest";
     CHECK(RegisterClassW(&wc));wc.lpfnWndProc=PopupProc;wc.lpszClassName=L"StandPopup";CHECK(RegisterClassW(&wc));
     hMain=CreateWindowW(L"ReminderTest",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,hInst,nullptr);
-    CHECK(hMain&&stats()&&updates()&&game()&&popups()&&training());return true;
+    CHECK(hMain&&stats()&&updates()&&game()&&popups()&&browserBreaks()&&oledClock()&&training());return true;
 }
 int main(){
     setbuf(stdout,nullptr);

@@ -129,13 +129,48 @@ static wstring pauseReason(){
     }
 }
 static bool connected=false;
-static void refresh(){connected=screens().asus!=nullptr;}
+static bool blackVisible(){return hBlack&&IsWindowVisible(hBlack)&&!IsIconic(hBlack);}
+static bool manualBlack(){return !blackAuto&&blackVisible();}
+static RECT panelBounds{};
+static bool blackPaused=false;
 static void save(){
     if(testMode)return;
     SetCfg(L"OledSeconds",elapsed);SetCfg(L"OledLater",(DWORD)snooze);
     SetCfg(L"OledReason",requested?DWORD(reason):0);
     SetCfg(L"OledRequested",(DWORD)requested);
 }
+// Split accounting at the instant the manual cover opens or closes. Keep
+// fractional seconds across pauses and never charge a suspended interval.
+static void accountTime(ULONGLONG now){
+    ULONGLONG delta=previous?now-previous:0;
+    previous=now;
+    if(!enabled||!connected||!lit||requested||finish||blackPaused||delta>5000)return;
+    static DWORD ms=0;
+    ms+=(DWORD)delta;
+    if(ms<1000)return;
+    DWORD before=elapsed;
+    elapsed+=ms/1000;ms%=1000;
+    if(elapsed/60!=before/60)save();
+}
+static bool coversPanel(const RECT &cover,const RECT &panel){
+    return !IsRectEmpty(&panel)&&cover.left<=panel.left&&cover.top<=panel.top&&
+           cover.right>=panel.right&&cover.bottom>=panel.bottom;
+}
+static void syncBlackPause(){
+    RECT cover{};
+    bool covered=manualBlack()&&GetWindowRect(hBlack,&cover)&&coversPanel(cover,panelBounds);
+    if(blackPaused==covered)return;
+    accountTime(GetTickCount64());
+    blackPaused=covered;
+    if(enabled&&covered)save();
+}
+static void rememberPanel(HMONITOR screen){
+    connected=screen!=nullptr;
+    MONITORINFO mi={sizeof(mi)};
+    panelBounds=screen&&GetMonitorInfoW(screen,&mi)?mi.rcMonitor:RECT{};
+    syncBlackPause();
+}
+static void refresh(){rememberPanel(screens().asus);}
 static bool shortcut=false;
 static constexpr int shortcutId=404;
 static void setShortcut(bool enable,bool interactive){
@@ -191,6 +226,7 @@ static wstring status(){
     if(!enabled)return L"Пауза — напоминания выключены";
     if(!connected)return L"Пауза — XG27AQDPG не обнаружен";
     if(!lit)return L"Пауза — Windows выключила дисплей";
+    if(blackPaused)return L"Пауза — чёрный экран на ASUS";
     if(busy)return L"Проверка перед запуском";
     if(snooze>time(NULL))return L"Напоминание отложено до "+Clock(snooze);
     if(elapsed<interval*3600)return L"Идёт отсчёт времени работы экрана";
@@ -347,8 +383,6 @@ static bool shift(Pair p,bool manual=false){
 }
 // Manual blackout and pixel cleaning never own the same snapshot at once.
 static bool blackTransfer=false;
-static bool blackVisible(){return hBlack&&IsWindowVisible(hBlack)&&!IsIconic(hBlack);}
-static bool manualBlack(){return !blackAuto&&blackVisible();}
 // Never infer success from a pending registry entry (restart, older version or lost reply).
 static bool sentOK=false, deferredRestore=false;
 static bool submitting=false;
@@ -408,8 +442,8 @@ static ULONGLONG warning=0, quietUntil=0;
 static bool checkingReturn=false, autoJob=false, announcing=false;
 static DWORD inputStamp=0;
 static bool mediaExe(const wstring &exe){
-    for(auto app:{L"chrome.exe",L"msedge.exe",L"opera.exe",L"opera_gx.exe",L"firefox.exe",
-                  L"browser.exe",L"brave.exe",L"vivaldi.exe",L"yandex.exe",L"vlc.exe",L"mpc-hc.exe",
+    if(BrowserExe(exe))return true;
+    for(auto app:{L"vlc.exe",L"mpc-hc.exe",
                   L"mpc-hc64.exe",L"mpc-be64.exe",L"potplayermini64.exe",L"wmplayer.exe",
                   L"video.ui.exe",L"microsoft.media.player.exe",L"zoom.exe",L"ms-teams.exe"})
         if(exe==app)return true;
@@ -634,7 +668,7 @@ static void command(int c,bool fromShortcut=false){
             else note(L"Для проверки подключите XG27AQDPG через DisplayPort и второй экран в режиме расширения.");
         }
         if(c==Start&&!requested){
-            Pair p=screens();connected=p.asus!=nullptr;
+            Pair p=screens();rememberPanel(p.asus);
             if(p.matches>1)blockedStart(L"Обнаружено несколько XG27AQDPG. Для очистки оставьте активным только один монитор этой модели.");
             else if(!connected)blockedStart(L"Windows не обнаружила отдельный XG27AQDPG через DisplayPort. Проверьте подключение и вход монитора. При двух экранах выберите «Расширить» в Win + P.");
             else if(!lit)blockedStart(L"Windows сообщает, что экран выключен. Включите дисплей и повторите запуск.");
@@ -691,11 +725,7 @@ static void tick(bool ready,bool away,bool blocked=false){
         refresh();
         if(connected)restore();
     }
-    ULONGLONG delta=previous?now-previous:0;previous=now;
-    if(enabled&&connected&&lit&&!requested&&!finish&&delta<=5000){
-        static DWORD ms=0;ms+=(DWORD)delta;
-        if(ms>=1000){DWORD before=elapsed;elapsed+=ms/1000;ms%=1000;if(elapsed/60!=before/60)save();}
-    }
+    accountTime(now);
     if(blackTransfer)delivery=blackVisible()?L"Напоминание после закрытия чёрного экрана":L"Ждём возврата окон с чёрного экрана";
     if(busy||announcing||blackTransfer)return;
     if(finish){
