@@ -46,7 +46,7 @@ enum Command { Open=2200, PlanA, PlanB, Whole, Sets, Pause, Resume, SkipRest, Co
 
 struct Session {
     Phase phase=Phase::Choose;
-    bool bySet=false, signal=false, popup=false;
+    bool bySet=true, signal=false, popup=false;
     int plan=0, index=0, first=0, set=1;
     ULONGLONG until=0, frozen=0;
     int seconds[2][count]={};
@@ -60,9 +60,12 @@ struct Session {
     bool anotherSet()const{return bySet&&set<item().sets;}
     bool finalStep()const{return index==count-1&&!anotherSet();}
     wstring title()const{return plan?L"Тренировка B":L"Тренировка A";}
+    wstring setLabel()const{
+        return L"Подход "+std::to_wstring(set)+L" из "+std::to_wstring(item().sets);
+    }
     wstring position()const{
         wstring line=L"Упражнение "+std::to_wstring(index+1)+L" из "+std::to_wstring(count);
-        if(bySet)line+=L"   ·   Подход "+std::to_wstring(set)+L" из "+std::to_wstring(item().sets);
+        if(bySet)line+=L"   ·   "+setLabel();
         return line;
     }
     wstring target()const{
@@ -140,7 +143,8 @@ static bool inUse(){
 static wstring menuLabel(){
     auto &s=session;
     if(!s.running())return L"Тренировка…";
-    return s.title()+L"   ·   "+(s.phase==Phase::Rest?s.clock(GetTickCount64()):
+    return s.title()+L"   ·   "+(s.bySet?s.setLabel()+L"   ·   ":wstring())+
+           (s.phase==Phase::Rest?s.clock(GetTickCount64()):
            s.phase==Phase::Paused?wstring(L"Пауза"):wstring(s.item().name));
 }
 }

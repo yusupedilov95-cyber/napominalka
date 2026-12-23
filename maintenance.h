@@ -5,6 +5,7 @@ enum { Work=2000, Break, Snooze, Ignore, Keys, KeyList, Folder, Changes, Rollbac
 static bool shortcuts=false,rollback=false,news=false;
 static const UINT keys[]={'N','R','T','B'};
 static const wchar_t *history=
+    L"3.24\nВ тренировках A и B по умолчанию отмечается каждый подход. Между подходами запускается отдых. Номер подхода виден в окне, уведомлении и меню возле часов.\n\n"
     L"3.23\nПерерывы видны поверх полноэкранного браузера. Журнал показывает причину задержки каждого напоминания. Ручной чёрный экран на ASUS приостанавливает отсчёт до очистки OLED.\n\n"
     L"3.22\nДомашние тренировки A и B. Старт с любого упражнения, отдых от 60 до 180 секунд, сигнал и ручная отметка за упражнение или подход.\n\n"
     L"3.21\nСкрытие уведомлений в игре, приём данных Dota 2 без ожидания, защита очистки OLED при перезапуске, проверка обновлений и импорта, исправления статистики и дат.\n\n"
@@ -88,13 +89,13 @@ static bool matchesFile(const wstring &path,const std::string &expected,DWORD ex
         if(expected[2*i]!=hex[digest[i]>>4]||expected[2*i+1]!=hex[digest[i]&15])return false;
     return ok;
 }
-static bool version322(const wstring &path){
-    return matchesFile(path,"be788c2ec42bd152ab975a8fdecc8b3673ff5be0f1bec9b883310e1fbc75c2ac",3630080);
+static bool version323(const wstring &path){
+    return matchesFile(path,"9d867f303e66a8b836c94a58cc9748247c25f555f0d0d7cd312e8edbb7343ba4",3636736);
 }
-static wstring previous(){wstring dir=folder();return dir.empty()?wstring():dir+L"\\Napominalka-3.22.exe";}
+static wstring previous(){wstring dir=folder();return dir.empty()?wstring():dir+L"\\Napominalka-3.23.exe";}
 static void retain(){
     auto old=ExePath()+L".old",dest=previous();
-    if(!dest.empty()&&version322(old))CopyFileW(old.c_str(),dest.c_str(),FALSE);
+    if(!dest.empty()&&version323(old))CopyFileW(old.c_str(),dest.c_str(),FALSE);
 }
 static void disableKeys(){
     for(int i=0;i<4;i++)UnregisterHotKey(hMain,400+i);

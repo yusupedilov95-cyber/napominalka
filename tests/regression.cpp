@@ -81,8 +81,8 @@ static bool updates(){
     CHECK(parseUpdate(manifest,info)&&info.version==APP_VERSION);
     CHECK(maintenance::matchesFile(L"release\\Napominalka.exe",info.digest));
     CHECK(maintenance::matchesFile(L"release\\Napominalka-"+info.version+L".exe",info.digest));
-    CHECK(maintenance::version322(L"release\\Napominalka-3.22.exe"));
-    CHECK(!maintenance::version322(L"release\\Napominalka.exe"));
+    CHECK(maintenance::version323(L"release\\Napominalka-3.23.exe"));
+    CHECK(!maintenance::version323(L"release\\Napominalka.exe"));
     CHECK(!maintenance::matchesFile(chosen,info.digest));
     info.digest[0]=info.digest[0]=='f'?'0':'f';
     CHECK(!maintenance::matchesFile(L"release\\Napominalka.exe",info.digest));
@@ -229,12 +229,16 @@ static bool training(){
     // Start at every row in both modes. Simulate late ticks and a very long set.
     for(int plan=0;plan<2;++plan)for(bool bySet:{false,true})for(int from=0;from<count;++from){
         Session s;ULONGLONG now=100;
-        CHECK(!s.bySet&&s.act(plan?PlanB:PlanA,now)&&s.act(bySet?Sets:Whole,now));
+        CHECK(s.bySet&&s.act(plan?PlanB:PlanA,now));
+        if(!bySet)CHECK(s.act(Whole,now));
         CHECK(s.act(First+from,now)&&s.first==from);
         for(int i=from;i<count;++i){
-            int sets=bySet?plans[plan][i].sets:1;
+            int prescribed=(!plan&&i==9)||(plan&&i>=9)?2:3;
+            CHECK(plans[plan][i].sets==prescribed);
+            int sets=bySet?prescribed:1;
             for(int n=1;n<=sets;++n){
                 CHECK(s.index==i&&s.set==n&&s.phase==Phase::Rest);
+                CHECK(!s.act(bySet?Whole:Sets,now)&&s.bySet==bySet);
                 CHECK(!s.signal&&!s.popup&&s.remaining(now)==expected[plan][i]*1000ULL);
                 CHECK(!s.act(Complete,now)&&!s.tick(s.until-1)&&s.clock(s.until-1)==L"00:01");
                 now=s.until;
@@ -270,7 +274,31 @@ static bool training(){
         return false;
     };
     HandleCmd(hMain,Open);
-    CHECK(hHub&&hubTab==workoutTab&&click(First+3));
+    CHECK(hHub&&hubTab==workoutTab&&session.bySet&&click(PlanB)&&click(First+3));
+    // B4: mark the first set in the hub, the second in a popup and the last
+    // in the hub again. Closing the popup alone does not complete a set.
+    CHECK(session.index==3&&session.set==1&&session.restMs()==90000);
+    CHECK(session.position().find(L"Подход 1 из 3")!=wstring::npos);
+    CHECK(click(SkipRest)&&click(Complete));
+    CHECK(session.index==3&&session.set==2&&session.phase==Phase::Rest&&session.restMs()==90000);
+    CHECK(session.next().find(L"Подход 3 из 3")!=wstring::npos);
+    CHECK(menuLabel().find(L"Подход 2 из 3")!=wstring::npos);
+    DestroyWindow(hHub);
+    CHECK(session.tick(session.until));dispatch(true);
+    CHECK(cur&&cur->kind==P_WORKOUT&&cur->text.find(L"Подход 2 из 3")!=wstring::npos);
+    OnAction(cur,HIT_B1);
+    CHECK(!cur&&session.index==3&&session.set==3&&session.phase==Phase::Rest&&session.restMs()==90000);
+    CHECK(session.next().find(L"Ягодичный мост")!=wstring::npos);
+    CHECK(session.tick(session.until));dispatch(true);
+    CHECK(cur&&cur->kind==P_WORKOUT&&cur->text.find(L"Подход 3 из 3")!=wstring::npos);
+    OnAction(cur,HIT_CLOSE);CHECK(!cur&&session.set==3&&session.phase==Phase::Perform);
+    WorkoutCommand(Open);CHECK(click(Complete));
+    CHECK(session.index==4&&session.set==1&&session.phase==Phase::Rest&&session.restMs()==90000);
+    CHECK(!session.act(Complete,GetTickCount64())&&session.set==1);
+    puts("Default B4, three individual 90s rests, hub, tray and popup to B5 set 1 OK");
+    CHECK(session.act(Stop,GetTickCount64()));WorkoutCommand(Open);
+    CHECK(click(PlanA)&&click(Whole)&&!session.bySet&&click(Sets)&&session.bySet);
+    CHECK(click(Whole)&&click(First+3));
     CHECK(session.index==3&&session.restMs()==120000&&session.item().sets==3&&inUse());
     CHECK(click(Pause)&&session.phase==Phase::Paused&&click(Resume));
     CHECK(click(SkipRest)&&click(Complete)&&session.index==4&&session.clock(GetTickCount64())==L"02:00");

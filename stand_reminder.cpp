@@ -93,7 +93,7 @@ static Popup *cur = nullptr;
 static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // ожидает показа P_REMIND или P_DONE
-#define APP_VERSION L"3.23"
+#define APP_VERSION L"3.24"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -1271,13 +1271,13 @@ static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); r
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
     bool ok=false;
-    if(maintenance::rollback&&maintenance::version322(maintenance::previous()))
+    if(maintenance::rollback&&maintenance::version323(maintenance::previous()))
         ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
     else {
         DeleteUrlCacheEntryW(updUrl.c_str());
         ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
     }
-    if(ok&&!(maintenance::rollback?maintenance::version322(dst):maintenance::matchesFile(dst,updDigest))){
+    if(ok&&!(maintenance::rollback?maintenance::version323(dst):maintenance::matchesFile(dst,updDigest))){
         DeleteFileW(dst.c_str());ok=false;
         Log(L"Контрольная сумма обновления не совпала. Установка отменена.");
     }
@@ -1471,14 +1471,14 @@ static void ShowPopup(Kind kind) {
         const auto &s=workout::session;
         p->label=s.title()+L"  ·  "+std::to_wstring(s.index+1)+L" / "+std::to_wstring(workout::count);
         p->title=s.item().name;
-        p->text=(s.bySet?L"Подход "+std::to_wstring(s.set)+L" из "+std::to_wstring(s.item().sets)+L"\n":wstring())+s.target();
+        p->text=(s.bySet?s.setLabel()+L"\n":wstring())+s.target();
         p->text2=s.bySet?L"Отметь подход, когда закончишь.":L"Выполни все подходы и нажми «Готово».";
         p->glyph=G_PERSON;p->c1=Color(255,61,220,151);p->c2=Color(255,20,158,168);
         p->nb=2;p->btn[0]={{},L"Открыть",false};p->btn[1]={{},L"Готово",true};break;
     }
     case P_NEWS:
         p->title=L"Что нового в версии " APP_VERSION;
-        p->text=L"Напоминания о перерыве теперь видны поверх видео в браузере. Чёрный экран на ASUS ставит на паузу отсчёт до очистки OLED.";
+        p->text=L"Тренировки A и B начинаются в режиме «По подходам». Отмечай каждый подход отдельно. Упражнение сменится после последнего подхода.";
         p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
         p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
     case P_OLED:
@@ -2809,9 +2809,9 @@ static void HandleCmd(HWND h, int c) {
         else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
         else if(c==Rollback){
             if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
-            if(MessageBoxW(h,L"Установить версию 3.22 и перезапустить программу? Настройки останутся в реестре. Изменения напоминаний и пауза OLED будут отменены.",L"Возврат к 3.22",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(MessageBoxW(h,L"Установить версию 3.23 и перезапустить программу? Настройки останутся в реестре. В тренировках снова будет выбран режим «По упражнениям».",L"Возврат к 3.23",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
             if(updBusy||oled::finish||oled::busy)return;
-            rollback=true;updPopupPending=false;updVersion=L"3.22";updUrl=UPDATE_RAW L"release/Napominalka-3.22.exe";UpdStartDownload();
+            rollback=true;updPopupPending=false;updVersion=L"3.23";updUrl=UPDATE_RAW L"release/Napominalka-3.23.exe";UpdStartDownload();
             if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
         }
         return;
@@ -3202,8 +3202,8 @@ static float HubWorkout(const HubCtx &c,float x,float y,float w){
         button(0,0,S(126),L"Тренировка A",PlanA,!s.plan);
         button(134,0,S(126),L"Тренировка B",PlanB,s.plan);
         float mode=w/sc-308;
-        button(mode,0,S(157),L"По упражнениям",Whole,!s.bySet);
-        button(mode+165,0,S(143),L"По подходам",Sets,s.bySet);
+        button(mode,0,S(143),L"По подходам",Sets,s.bySet);
+        button(mode+151,0,S(157),L"По упражнениям",Whole,!s.bySet);
         y+=S(53);
         label(0,0,w,22,s.bySet?L"Отмечай каждый подход. После последнего сменится упражнение.":
               L"Одна отметка за все подходы. Затем отдых перед следующим упражнением.",14,H_SUB);
@@ -3251,7 +3251,16 @@ static float HubWorkout(const HubCtx &c,float x,float y,float w){
     }
     y+=S(26);
     HCard(c,RectF(x,y,w,S(346)));
-    label(24,17,w-S(48),24,doing?L"ВЫПОЛНЯЙ УПРАЖНЕНИЕ":paused?L"ОТДЫХ НА ПАУЗЕ":L"ОТДЫХ ПЕРЕД УПРАЖНЕНИЕМ",13,accent,true);
+    const wchar_t *stage=paused?L"ОТДЫХ НА ПАУЗЕ":
+        doing?(s.bySet?L"ВЫПОЛНЯЙ ПОДХОД":L"ВЫПОЛНЯЙ УПРАЖНЕНИЕ"):
+              (s.bySet?L"ОТДЫХ ПЕРЕД ПОДХОДОМ":L"ОТДЫХ ПЕРЕД УПРАЖНЕНИЕМ");
+    label(24,17,w-S(48),24,stage,13,accent,true);
+    if(s.bySet){
+        for(int n=1;n<=s.item().sets;++n){
+            SolidBrush mark(n<s.set?H_G2:n==s.set?accent:Color(255,62,71,86));
+            c.g->FillRectangle(&mark,HR(c,RectF(x+w-S(54+36*(s.item().sets-n)),y+S(26),S(30),S(6))));
+        }
+    }
     label(24,44,w-S(48),42,s.item().name,23,H_TEXT,true);
     label(24,90,w-S(48),32,s.target(),19,H_TEXT,true);
     label(24,125,w-S(48),28,s.item().hint,14,H_SUB);
@@ -3259,7 +3268,7 @@ static float HubWorkout(const HubCtx &c,float x,float y,float w){
         Icon(*c.g,HR(c,RectF(x+S(24),y+S(180),S(56),S(56))),H_G1,H_G2,G_PERSON);
         label(99,177,w-S(124),29,s.bySet?L"Выполни один подход":L"Выполни все подходы",18,H_TEXT,true);
         label(99,208,w-S(124),25,L"Время выполнения не ограничено.",14,H_SUB);
-        button(24,264,w-S(48),s.bySet?L"Подход выполнен":L"Упражнение выполнено",Complete,true,58);
+        button(24,264,w-S(48),s.bySet?L"Подход "+std::to_wstring(s.set)+L" выполнен":L"Упражнение выполнено",Complete,true,58);
     }else{
         label(21,157,S(225),87,s.clock(now),64,accent,true);
         if(s.item().high){
@@ -3482,9 +3491,9 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
-    Btn(L"История изменений",L"Версии 3.3–3.23",L"Открыть",maintenance::Changes);
+    Btn(L"История изменений",L"Версии 3.3–3.24",L"Открыть",maintenance::Changes);
     Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
-    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.22…",maintenance::Rollback);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.23…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;
