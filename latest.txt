@@ -1,3 +1,3 @@
-3.25
-https://raw.githubusercontent.com/yusupedilov95-cyber/napominalka/main/release/Napominalka-3.25.exe
-96a924e1fca2d75c1be05a0ef476045deef8fd73c944d32fdae4c404f867c326
+3.26
+https://raw.githubusercontent.com/yusupedilov95-cyber/napominalka/main/release/Napominalka-3.26.exe
+8f2b45409edfa7bf17617b39c2a205680782822c26c6dc6b2250c12a0a1f5450

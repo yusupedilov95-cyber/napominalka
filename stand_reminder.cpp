@@ -73,6 +73,7 @@ struct Row { wstring name, right, line2; };
 struct Btn { RectF r; wstring text; bool primary; };
 struct Popup {
     HWND hwnd = NULL; Kind kind = P_REMIND;
+    bool manualStand = false;           // только для открытого по команде «Пора встать»
     wstring label, title, text, text2; int glyph = 0; RectF text2R;
     wstring customId;
     std::vector<Row> rows; RectF listR; int chartV[7] = {}; bool chartMinutes = false;
@@ -93,7 +94,8 @@ static Popup *cur = nullptr;
 static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // ожидает показа P_REMIND или P_DONE
-#define APP_VERSION L"3.25"
+static bool manualPending = false;
+#define APP_VERSION L"3.26"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -365,7 +367,7 @@ static bool applyGsi(const std::string &body){
     auto first=skip(0);
     if(first==std::string::npos||body[first]!='{'||body[body.find_last_not_of(" \t\r\n")]!='}')return false;
     int depth=0;bool map=false,provider=false;
-    std::string state;
+    std::string state,winner;
     for(size_t i=0;i<body.size();++i){
         if(body[i]=='{'||body[i]=='['){++depth;continue;}
         if(body[i]=='}'||body[i]==']'){if(--depth<0)return false;if(depth==1)map=false;continue;}
@@ -381,16 +383,18 @@ static bool applyGsi(const std::string &body){
         if(depth==1){
             if(key=="provider"&&body[val]=='{')provider=true;
             map=key=="map"&&body[val]=='{';
-        }else if(depth==2&&map&&key=="game_state"){
+        }else if(depth==2&&map&&(key=="game_state"||key=="win_team")){
+            if(key=="win_team"&&body[val]!='"')continue;
             if(body[val]!='"')return false;
             size_t end=body.find('"',val+1);
             if(end==std::string::npos)return false;
-            state=body.substr(val+1,end-val-1);
+            (key=="game_state"?state:winner)=body.substr(val+1,end-val-1);
         }
     }
     if(depth||(!provider&&state.empty()))return false;
     gsiLast=GetTickCount();if(!gsiLast)gsiLast=1;
-    gsiInMatch=!state.empty()&&state.find("POST_GAME")==std::string::npos&&
+    gsiInMatch=!state.empty()&&winner!="radiant"&&winner!="dire"&&
+               state!="DOTA_GAMERULES_STATE_LAST"&&state.find("POST_GAME")==std::string::npos&&
                state.find("DISCONNECT")==std::string::npos&&state.find("STATE_INIT")==std::string::npos;
     return true;
 }
@@ -800,11 +804,14 @@ static void GamePoll() {
     // Resolve paths only for candidate games. No extra process snapshot.
     std::set<wstring> candidates;
     for(const auto &kv:knownGames)candidates.insert(kv.first.substr(kv.first.find_last_of(L"\\/")+1));
-    bool detected=false;
+    bool detected=false,dotaRunning=false;
     PROCESSENTRY32W pe = { sizeof pe };
     if(!Process32FirstW(sn,&pe)){CloseHandle(sn);return;}
     do {
-        if(gameName(pe.szExeFile))detected=true;
+        if(gameName(pe.szExeFile)){
+            detected=true;
+            if(!_wcsicmp(pe.szExeFile,L"dota2.exe"))dotaRunning=true;
+        }
         if(candidates.empty()||!candidates.count(Lower(pe.szExeFile)))continue;
         DWORD pid = pe.th32ProcessID; if (pid <= 4) continue;
         PidInfo inf; auto it = pidCache.find(pid);
@@ -818,6 +825,10 @@ static void GamePoll() {
         if (kg != knownGames.end()) running.insert(kg->second);
         next[pid] = inf;
     } while (Process32NextW(sn, &pe));
+    // Dota can exit before sending POST_GAME. Never infer an exit from a partial scan.
+    if(GetLastError()==ERROR_NO_MORE_FILES&&!dotaRunning&&gsiLast){
+        gsiLast=0;gsiInMatch=false;
+    }
     CloseHandle(sn);
     namedGame=detected;
     pidCache.swap(next);
@@ -1274,13 +1285,13 @@ static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); r
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
     bool ok=false;
-    if(maintenance::rollback&&maintenance::version324(maintenance::previous()))
+    if(maintenance::rollback&&maintenance::version325(maintenance::previous()))
         ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
     else {
         DeleteUrlCacheEntryW(updUrl.c_str());
         ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
     }
-    if(ok&&!(maintenance::rollback?maintenance::version324(dst):maintenance::matchesFile(dst,updDigest))){
+    if(ok&&!(maintenance::rollback?maintenance::version325(dst):maintenance::matchesFile(dst,updDigest))){
         DeleteFileW(dst.c_str());ok=false;
         Log(L"Контрольная сумма обновления не совпала. Установка отменена.");
     }
@@ -1367,7 +1378,7 @@ static void RepeatLater() {
     Schedule(IGNORE_MIN, ACT_REMIND);
     Log(L"Окно «Пора встать» закрыто без ответа — повтор через " + std::to_wstring(IGNORE_MIN) + L" мин");
 }
-static void ShowPopup(Kind kind);
+static void ShowPopup(Kind kind, bool manualStand=false);
 #include "workout.h"
 static void WorkoutCommand(int cmd);
 static bool blackAuto = false;
@@ -1382,7 +1393,7 @@ static void deferVisibleNotice(const Popup &popup){
 }
 static wstring showCustomId;
 namespace protection {static void reset();}
-static void ShowPopup(Kind kind) {
+static void ShowPopup(Kind kind, bool manualStand) {
     protection::reset();
     if (cur && cur->kind==P_WORKOUT && kind!=P_WORKOUT && !cur->closing)
         workout::session.popup=true; // restore after the interrupting notice, without replaying audio
@@ -1391,6 +1402,7 @@ static void ShowPopup(Kind kind) {
     if (cur && !cur->closing && (cur->kind==P_CUSTOM||cur->kind==P_TIMER)) deferVisibleNotice(*cur);
     if (cur) { DestroyWindow(cur->hwnd); cur = nullptr; }
     Popup *p = new Popup(); p->kind = kind;
+    p->manualStand = manualStand;
     p->label = L"НАПОМИНАЛКА  ·  " + Clock(time(NULL));
     switch (kind) {
     case P_REMIND:
@@ -1483,7 +1495,7 @@ static void ShowPopup(Kind kind) {
     }
     case P_NEWS:
         p->title=L"Что нового в версии " APP_VERSION;
-        p->text=L"После отдыха звучит сигнал и появляется окно «Отдых окончен» с названием упражнения и номером подхода. Это работает и на открытой странице тренировки.";
+        p->text=L"«Напомнить сейчас» работает даже во время матча. Если уже отдохнул, нажми «Я уже постоял» в меню возле часов.";
         p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
         p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
     case P_OLED:
@@ -1659,7 +1671,8 @@ static LRESULT CALLBACK PopupProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 DismissAnimated();return 0;
             }
             // Убираем уже показанное окно без повторной постановки в очередь.
-            if (!p->closing && !p->dragging && cur == p && (p->kind == P_REMIND || p->kind == P_DONE) && (StandBlocked(ShouldDefer())||oled::blackVisible())) {
+            if (!p->closing && !p->dragging && cur == p && (p->kind == P_REMIND || p->kind == P_DONE) &&
+                (oled::blackVisible() || (!p->manualStand && StandBlocked(ShouldDefer())))) {
                 bool remind = p->kind == P_REMIND;
                 cur = nullptr; DestroyWindow(h);
                 if (remind) RepeatLater();
@@ -2180,7 +2193,7 @@ static void CheckAway() {
             away = true; awayLastInput = time(NULL) - idle;
             Log(L"Отошёл от компьютера (мышь и клавиатура не трогались " + std::to_wstring(idle / 60) + L" мин) — напоминания на паузе");
             if (cur && cur->kind == P_REMIND) { HWND w = cur->hwnd; cur = nullptr; DestroyWindow(w); }
-            if (pendingKind == P_REMIND) pendingKind = -1;
+            if (pendingKind == P_REMIND) { pendingKind = -1; manualPending = false; }
             if (dueAction == ACT_REMIND) dueAction = ACT_NONE;      // пауза, пока не вернётся
             UpdateTip();
         }
@@ -2783,6 +2796,31 @@ static HMENU BuildFullMenu() {
             AppendMenuW(mn, MF_STRING, M_EXIT, L"Выход");
     return mn;
 }
+static void ClearStandQueue() {
+    manualPending=false;
+    pendingKind=-1;
+    notices.erase(std::remove_if(notices.begin(),notices.end(),[](const Notice &n){
+        return n.kind==P_REMIND || n.kind==P_DONE;
+    }),notices.end());
+}
+// A user request overrides game suppression and the post-game delay only for this popup.
+static void ShowManualStand() {
+    if(oled::blackVisible()||oled::busy||oled::finish||oled::announcing||oled::warning)return;
+    if(cur&&(cur->dragging||cur->kind==P_OLED||cur->kind==P_QUIT))return;
+    manualPending=false;
+    pendingKind=-1;
+    if(cur&&cur->kind==P_REMIND){
+        cur->manualStand=true;
+        cur->shownAt=GetTickCount();
+        SetWindowPos(cur->hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+    }else{
+        if(cur&&cur->kind==P_NEWS)maintenance::news=true;
+        if(cur&&cur->kind==P_UPDATE)updPopupPending=true;
+        ShowPopup(P_REMIND,true);
+        Log(L"Показано окно «Пора встать» по команде «Напомнить сейчас»");
+    }
+    UpdateTip();
+}
 static void HandleCmd(HWND h, int c) {
     if(c>=workout::Open&&c<=workout::Last){WorkoutCommand(c);return;}
     if(c>=M_PERF&&c<=M_DESKTOP){protection::toggle(c);return;}
@@ -2814,9 +2852,9 @@ static void HandleCmd(HWND h, int c) {
         else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
         else if(c==Rollback){
             if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
-            if(MessageBoxW(h,L"Установить версию 3.24 и перезапустить программу? Настройки останутся в реестре. Вернётся прежний способ уведомления о конце отдыха.",L"Возврат к 3.24",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(MessageBoxW(h,L"Установить версию 3.25 и перезапустить программу? Настройки останутся в реестре. В этой версии игра может блокировать команду «Напомнить сейчас».",L"Возврат к 3.25",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
             if(updBusy||oled::finish||oled::busy)return;
-            rollback=true;updPopupPending=false;updVersion=L"3.24";updUrl=UPDATE_RAW L"release/Napominalka-3.24.exe";UpdStartDownload();
+            rollback=true;updPopupPending=false;updVersion=L"3.25";updUrl=UPDATE_RAW L"release/Napominalka-3.25.exe";UpdStartDownload();
             if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
         }
         return;
@@ -2826,10 +2864,11 @@ static void HandleCmd(HWND h, int c) {
         oled::command(c);return;
     }
             if (c == M_NOW) {
-                if(dueAction==ACT_DONE||(cur&&cur->kind==P_REMIND))return;
-                dueAction=ACT_NONE;pendingKind=P_REMIND;
-                if(!cur&&!StandBlocked(ShouldDefer())&&!oled::blackVisible()){pendingKind=-1;ShowPopup(P_REMIND);}
-                UpdateTip();
+                if(dueAction==ACT_DONE)return;
+                ClearStandQueue();
+                dueAction=ACT_NONE;pendingKind=P_REMIND;manualPending=true;
+                ShowManualStand();
+                if(manualPending)UpdateTip();
             }
             else if (c == M_AUTO) SetAutoStart(!AutoStartOn());
             else if (c == M_VOICE) SetVoice(!VoiceOn());
@@ -2953,11 +2992,14 @@ static void HandleCmd(HWND h, int c) {
             else if (c == M_DOTA_OFF) DisconnectDota(h);
             else if (c == M_AWAY) SetCfg(L"CountAway", !CountAway());
             else if (c == M_ALREADY) {   // встал сам, без напоминания: засчитать и начать час заново
+                ClearStandQueue();
+                if(cur&&cur->kind==P_REMIND){OnAction(cur,HIT_B2);return;}
                 // «Да, встал» already credited the current break.
                 if(dueAction!=ACT_DONE)StatAddStandUp();
-                sittingSince = time(NULL); pendingKind = -1;
+                sittingSince = time(NULL);
                 Schedule(WORK_MIN, ACT_REMIND);
-                if((cur&&cur->kind!=P_REMIND)||StandBlocked(ShouldDefer())||oled::blackVisible())pendingKind=P_DONE;
+                if(StandBlocked(ShouldDefer()))return;
+                if(cur||oled::blackVisible())pendingKind=P_DONE;
                 else ShowPopup(P_DONE);
             }
             else if (c >= M_ST_MINUS && c <= M_ST_RESET) {
@@ -3496,9 +3538,9 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
-    Btn(L"История изменений",L"Версии 3.3–3.25",L"Открыть",maintenance::Changes);
+    Btn(L"История изменений",L"Версии 3.3–3.26",L"Открыть",maintenance::Changes);
     Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
-    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.24…",maintenance::Rollback);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.25…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;
@@ -3672,6 +3714,7 @@ static bool WorkoutNotice(bool otherWaiting){
     return sounded;
 }
 static void dispatch(bool ready, bool standReady=false){
+    if(manualPending){ShowManualStand();return;}
     auto pending=[](Kind k,const wstring &id=L""){
         return std::any_of(notices.begin(),notices.end(),[&](const Notice &n){return n.kind==k&&n.id==id;});
     };
@@ -3728,7 +3771,8 @@ static void LogStandWait(bool blocked, bool ready) {
     static const wchar_t *lastReason = nullptr;
     static wstring lastExe;
     if (pendingKind < 0) { lastKind = -1; return; }
-    const bool match = GsiActive() && gsiInMatch;
+    if(manualPending){blocked=false;ready=true;}
+    const bool match = !manualPending && GsiActive() && gsiInMatch;
     const wchar_t *reason = match ? L"идёт матч Dota 2" :
         blocked ? L"на весь экран открыто " :
         oled::blackVisible() ? L"включён чёрный экран" :
@@ -3750,9 +3794,10 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        if(!maintenance::shortcuts||oled::busy||oled::warning)return 0;
+        if(!maintenance::shortcuts)return 0;
+        if(wp==401){HandleCmd(h,M_NOW);return 0;}
+        if(oled::busy||oled::warning)return 0;
         if(wp==400)HubShow();
-        if(wp==401&&!cur&&!StandBlocked(ShouldDefer())&&dueAction!=ACT_DONE)HandleCmd(h,M_NOW);
         if(wp==402&&!timerEnd&&!timerPending)HandleCmd(h,M_TIMER_LAST);
         if(wp==403&&!ShouldDefer())BlackCreate(true);
         return 0;

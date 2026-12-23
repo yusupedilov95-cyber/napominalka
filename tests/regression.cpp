@@ -89,8 +89,8 @@ static bool updates(){
     CHECK(parseUpdate(manifest,info)&&info.version==APP_VERSION);
     CHECK(maintenance::matchesFile(L"release\\Napominalka.exe",info.digest));
     CHECK(maintenance::matchesFile(L"release\\Napominalka-"+info.version+L".exe",info.digest));
-    CHECK(maintenance::version324(L"release\\Napominalka-3.24.exe"));
-    CHECK(!maintenance::version324(L"release\\Napominalka.exe"));
+    CHECK(maintenance::version325(L"release\\Napominalka-3.25.exe"));
+    CHECK(!maintenance::version325(L"release\\Napominalka.exe"));
     CHECK(!maintenance::matchesFile(chosen,info.digest));
     info.digest[0]=info.digest[0]=='f'?'0':'f';
     CHECK(!maintenance::matchesFile(L"release\\Napominalka.exe",info.digest));
@@ -119,6 +119,12 @@ static bool game(){
     }
     CHECK(applyGsi(body)&&gsiInMatch);
     CHECK(!applyGsi("{}")&&gsiInMatch);
+    CHECK(applyGsi(R"({"map":{"game_state":"DOTA_GAMERULES_STATE_GAME_IN_PROGRESS","win_team":"none"},"previously":{"map":{"win_team":"dire"}}})")&&gsiInMatch);
+    CHECK(applyGsi(R"({"map":{"game_state":"DOTA_GAMERULES_STATE_GAME_IN_PROGRESS","win_team":"radiant"}})")&&!gsiInMatch);
+    CHECK(applyGsi(R"({"map":{"win_team":"dire","game_state":"DOTA_GAMERULES_STATE_GAME_IN_PROGRESS"}})")&&!gsiInMatch);
+    CHECK(applyGsi(body)&&gsiInMatch);
+    CHECK(applyGsi(R"({"provider":{},"previously":{"map":{"game_state":"DOTA_GAMERULES_STATE_GAME_IN_PROGRESS"}}})")&&!gsiInMatch);
+    CHECK(applyGsi(R"({"map":{"game_state":"DOTA_GAMERULES_STATE_LAST"}})")&&!gsiInMatch);
     CHECK(applyGsi(R"({"map":{"game_state":"DOTA_GAMERULES_STATE_POST_GAME"}})")&&!gsiInMatch);
     WSADATA w;CHECK(!WSAStartup(MAKEWORD(2,2),&w));
     gsiSock=socket(AF_INET,SOCK_STREAM,0);CHECK(gsiSock!=INVALID_SOCKET);
@@ -161,6 +167,58 @@ static bool popups(){
     CHECK(!cur&&notices.size()==1&&notices.front().minutes==11);
     DestroyWindow(hBlack);hBlack=nullptr;notices.clear();
     puts("Timer and custom notice requeue, silent return, manual blackout OK");return true;
+}
+static bool manualBreaks(){
+    SetVoice(false);
+    const auto count=StatGet(L"Total");
+    unsigned start=sounds;
+    CHECK(applyGsi(R"({"map":{"game_state":"DOTA_GAMERULES_STATE_GAME_IN_PROGRESS"}})")&&ShouldDefer());
+    // An automatic reminder reached its deadline in a match. Keep an unrelated timer.
+    dueAction=ACT_NONE;pendingKind=P_REMIND;timerPending=true;pendingMinutes=13;
+    dispatch(false);CHECK(!cur&&notices.size()==2&&sounds==start);
+    HandleCmd(hMain,M_NOW);
+    CHECK(cur&&cur->kind==P_REMIND&&cur->manualStand&&IsWindowVisible(cur->hwnd));
+    CHECK(pendingKind<0&&!manualPending&&notices.size()==1&&notices.front().kind==P_TIMER);
+    HWND first=cur->hwnd;
+    for(int i=0;i<3;i++){
+        SendMessageW(first,WM_TIMER,T_TOP,0);
+        CHECK(cur&&cur->hwnd==first);
+        HandleCmd(hMain,M_NOW);
+        CHECK(cur&&cur->hwnd==first&&sounds==start+1);
+    }
+    OnAction(cur,HIT_B2);
+    CHECK(!cur&&StatGet(L"Total")==count+1&&dueAction==ACT_REMIND&&dueAt-time(NULL)>=WORK_MIN*60-1);
+    CHECK(applyGsi(R"({"map":{"game_state":"DOTA_GAMERULES_STATE_POST_GAME"}})")&&!gsiInMatch);
+    dispatch(true);CHECK(cur&&cur->kind==P_TIMER&&timerFiredMin==13&&notices.empty());
+    DestroyWindow(cur->hwnd);dispatch(true);CHECK(!cur&&pendingKind<0);
+    // An already visible reminder can be made manual without a second sound.
+    pendingKind=P_REMIND;dispatch(true);CHECK(cur&&!cur->manualStand);
+    first=cur->hwnd;start=sounds;
+    gsiLast=GetTickCount();gsiInMatch=true;
+    maintenance::shortcuts=true;
+    MainProc(hMain,WM_HOTKEY,401,0);SendMessageW(first,WM_TIMER,T_TOP,0);
+    CHECK(cur&&cur->hwnd==first&&cur->manualStand&&sounds==start);
+    HandleCmd(hMain,M_ALREADY);
+    CHECK(!cur&&pendingKind<0&&StatGet(L"Total")==count+2&&dueAction==ACT_REMIND);
+    // A manual request waits for OLED protection, then bypasses the match once.
+    oled::busy=true;MainProc(hMain,WM_HOTKEY,401,0);dispatch(false);
+    CHECK(manualPending&&!cur&&sounds==start);
+    oled::busy=false;
+    hBlack=CreateWindowW(L"STATIC",L"",WS_POPUP|WS_VISIBLE,0,0,1,1,nullptr,nullptr,hInst,nullptr);
+    dispatch(false);CHECK(manualPending&&!cur);
+    DestroyWindow(hBlack);hBlack=nullptr;dispatch(false);
+    CHECK(cur&&cur->manualStand&&sounds==start+1&&!manualPending);
+    OnAction(cur,HIT_B1);CHECK(!cur&&dueAction==ACT_DONE);
+    HandleCmd(hMain,M_NOW);CHECK(!cur&&!manualPending&&dueAction==ACT_DONE);
+    HandleCmd(hMain,M_ALREADY);CHECK(!cur&&StatGet(L"Total")==count+3&&pendingKind<0);
+    maintenance::shortcuts=false;
+    pendingKind=P_REMIND;dispatch(false);CHECK(!cur&&notices.size()==1);
+    MainProc(hMain,WM_HOTKEY,401,0);CHECK(!cur);
+    HandleCmd(hMain,M_ALREADY);
+    CHECK(!cur&&pendingKind<0&&notices.empty()&&StatGet(L"Total")==count+4);
+    gsiLast=0;gsiInMatch=false;dispatch(true);CHECK(!cur&&sounds==start+1);
+    puts("Manual game override, repeated clicks, hotkey, OLED wait, credit once and no stale notice OK");
+    return true;
 }
 static bool browserBreaks(){
     for(auto name:{L"Opera.exe",L"opera_gx.exe",L"CHROME.EXE",L"msedge.exe",L"firefox.exe",
@@ -360,7 +418,7 @@ static bool run(){
     WNDCLASSW wc={};wc.hInstance=hInst;wc.lpfnWndProc=testProc;wc.lpszClassName=L"ReminderTest";
     CHECK(RegisterClassW(&wc));wc.lpfnWndProc=PopupProc;wc.lpszClassName=L"StandPopup";CHECK(RegisterClassW(&wc));
     hMain=CreateWindowW(L"ReminderTest",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,hInst,nullptr);
-    CHECK(hMain&&stats()&&updates()&&game()&&popups()&&browserBreaks()&&oledClock()&&training());return true;
+    CHECK(hMain&&stats()&&updates()&&game()&&popups()&&manualBreaks()&&browserBreaks()&&oledClock()&&training());return true;
 }
 int main(){
     setbuf(stdout,nullptr);
