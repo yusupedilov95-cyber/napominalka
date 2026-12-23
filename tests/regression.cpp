@@ -89,8 +89,8 @@ static bool updates(){
     CHECK(parseUpdate(manifest,info)&&info.version==APP_VERSION);
     CHECK(maintenance::matchesFile(L"release\\Napominalka.exe",info.digest));
     CHECK(maintenance::matchesFile(L"release\\Napominalka-"+info.version+L".exe",info.digest));
-    CHECK(maintenance::version325(L"release\\Napominalka-3.25.exe"));
-    CHECK(!maintenance::version325(L"release\\Napominalka.exe"));
+    CHECK(maintenance::version326(L"release\\Napominalka-3.26.exe"));
+    CHECK(!maintenance::version326(L"release\\Napominalka.exe"));
     CHECK(!maintenance::matchesFile(chosen,info.digest));
     info.digest[0]=info.digest[0]=='f'?'0':'f';
     CHECK(!maintenance::matchesFile(L"release\\Napominalka.exe",info.digest));
@@ -158,14 +158,14 @@ static bool popups(){
         }
         DestroyWindow(cur->hwnd);
     }
-    hBlack=CreateWindowW(L"STATIC",L"",WS_POPUP|WS_VISIBLE,0,0,1,1,nullptr,nullptr,hInst,nullptr);
+    BlackCreate(true,true);
     CHECK(oled::manualBlack());
     StatAddStandUp();Schedule(STAND_MIN,ACT_DONE);
     auto before=StatGet(L"Total");HandleCmd(hMain,M_ALREADY);
     CHECK(!cur&&StatGet(L"Total")==before&&dueAction==ACT_REMIND&&pendingKind==P_DONE);
     pendingKind=-1;timerPending=true;pendingMinutes=11;dispatch(true);
     CHECK(!cur&&notices.size()==1&&notices.front().minutes==11);
-    DestroyWindow(hBlack);hBlack=nullptr;notices.clear();
+    DestroyWindow(hBlack);notices.clear();
     puts("Timer and custom notice requeue, silent return, manual blackout OK");return true;
 }
 static bool manualBreaks(){
@@ -204,9 +204,9 @@ static bool manualBreaks(){
     oled::busy=true;MainProc(hMain,WM_HOTKEY,401,0);dispatch(false);
     CHECK(manualPending&&!cur&&sounds==start);
     oled::busy=false;
-    hBlack=CreateWindowW(L"STATIC",L"",WS_POPUP|WS_VISIBLE,0,0,1,1,nullptr,nullptr,hInst,nullptr);
+    BlackCreate(true,true);
     dispatch(false);CHECK(manualPending&&!cur);
-    DestroyWindow(hBlack);hBlack=nullptr;dispatch(false);
+    DestroyWindow(hBlack);dispatch(false);
     CHECK(cur&&cur->manualStand&&sounds==start+1&&!manualPending);
     OnAction(cur,HIT_B1);CHECK(!cur&&dueAction==ACT_DONE);
     HandleCmd(hMain,M_NOW);CHECK(!cur&&!manualPending&&dueAction==ACT_DONE);
@@ -248,6 +248,63 @@ static bool browserBreaks(){
     dispatch(true);CHECK(cur&&cur->kind==P_TIMER&&timerFiredMin==13&&notices.empty());
     DestroyWindow(cur->hwnd);
     puts("Browsers, match priority, Alt+Tab grace, isolated queue and single sound OK");return true;
+}
+static bool coveredBreaks(){
+    SetVoice(false);
+    SetCfg(L"BlackMove",0); // never transfer other test desktop windows
+    BlackCreate(true);
+    CHECK(hBlack&&oled::manualBlack()&&!blackBoth);
+    RECT cover{};
+    CHECK(GetWindowRect(hBlack,&cover));
+    SetCfg(L"Position",POS_CUSTOM);
+    SetCfg(L"PosX",cover.left+40);SetCfg(L"PosY",cover.top+40);
+    const auto count=StatGet(L"Total");
+    unsigned start=sounds;
+    pendingKind=P_REMIND;dueAction=ACT_NONE;
+    timerPending=true;pendingMinutes=17;
+    dispatch(false,false);CHECK(!cur&&notices.size()==2);
+    dispatch(true,true);
+    if(GetSystemMetrics(SM_CMONITORS)>1){
+        auto visible=[](const RECT &black){
+            RECT window{},overlap{};
+            return cur&&IsWindowVisible(cur->hwnd)&&GetWindowRect(cur->hwnd,&window)&&
+                !IntersectRect(&overlap,&window,&black)&&oled::coversPanel(cur->standWork,window);
+        };
+        CHECK(cur&&cur->kind==P_REMIND&&!cur->manualStand&&sounds==start+1);
+        cur->t=1;Render(cur);CHECK(visible(cover));
+        CHECK(notices.size()==1&&notices.front().kind==P_TIMER);
+        auto first=cur->hwnd;
+        gsiLast=GetTickCount();gsiInMatch=true;
+        ShowWindow(first,SW_HIDE);HandleCmd(hMain,M_NOW);
+        SendMessageW(first,WM_TIMER,T_TOP,0);
+        CHECK(visible(cover)&&cur->hwnd==first&&cur->manualStand&&sounds==start+1);
+        OnAction(cur,HIT_B2);CHECK(!cur&&StatGet(L"Total")==count+1);
+        gsiLast=0;gsiInMatch=false;
+        pendingKind=P_DONE;dispatch(true,true);
+        CHECK(cur&&cur->kind==P_DONE&&sounds==start+2);
+        cur->t=1;Render(cur);CHECK(visible(cover));
+        ShowWindow(hBlack,SW_MINIMIZE);SendMessageW(cur->hwnd,WM_TIMER,T_TOP,0);
+        CHECK(cur&&IsRectEmpty(&cur->standWork)&&cur->x==cover.left+40&&cur->y==cover.top+40);
+        CHECK((LONG)GetCfg(L"PosX",0)==cover.left+40&&(LONG)GetCfg(L"PosY",0)==cover.top+40);
+        OnAction(cur,HIT_B0);
+        puts("Two monitors: automatic, manual, hidden window recovery, return notice, original placement OK");
+    }else{
+        CHECK(!cur&&sounds==start&&StandScreen().blocked);
+        HandleCmd(hMain,M_NOW);CHECK(!cur&&manualPending);
+        ShowWindow(hBlack,SW_MINIMIZE);dispatch(false,false);
+        CHECK(cur&&cur->manualStand&&sounds==start+1);
+        OnAction(cur,HIT_B2);CHECK(!cur&&StatGet(L"Total")==count+1);
+        puts("Single monitor: wait for cover to close and show manual request once OK");
+    }
+    dispatch(true);CHECK(cur&&cur->kind==P_TIMER&&timerFiredMin==17&&notices.empty());
+    DestroyWindow(cur->hwnd);
+    BlackCreate(true,true);CHECK(StandScreen().blocked);
+    HandleCmd(hMain,M_NOW);CHECK(!cur&&manualPending);
+    HandleCmd(hMain,M_ALREADY);CHECK(!manualPending&&!cur&&pendingKind==P_DONE);
+    dispatch(true,true);CHECK(!cur);
+    DestroyWindow(hBlack);dispatch(true,true);CHECK(cur&&cur->kind==P_DONE);
+    DestroyWindow(cur->hwnd);SetCfg(L"Position",POS_BR);
+    return true;
 }
 static bool oledClock(){
     using namespace oled;
@@ -418,7 +475,7 @@ static bool run(){
     WNDCLASSW wc={};wc.hInstance=hInst;wc.lpfnWndProc=testProc;wc.lpszClassName=L"ReminderTest";
     CHECK(RegisterClassW(&wc));wc.lpfnWndProc=PopupProc;wc.lpszClassName=L"StandPopup";CHECK(RegisterClassW(&wc));
     hMain=CreateWindowW(L"ReminderTest",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,hInst,nullptr);
-    CHECK(hMain&&stats()&&updates()&&game()&&popups()&&manualBreaks()&&browserBreaks()&&oledClock()&&training());return true;
+    CHECK(hMain&&stats()&&updates()&&game()&&popups()&&manualBreaks()&&browserBreaks()&&coveredBreaks()&&oledClock()&&training());return true;
 }
 int main(){
     setbuf(stdout,nullptr);

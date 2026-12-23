@@ -74,6 +74,7 @@ struct Btn { RectF r; wstring text; bool primary; };
 struct Popup {
     HWND hwnd = NULL; Kind kind = P_REMIND;
     bool manualStand = false;           // только для открытого по команде «Пора встать»
+    RECT standWork{};                   // временное размещение при открытой луне
     wstring label, title, text, text2; int glyph = 0; RectF text2R;
     wstring customId;
     std::vector<Row> rows; RectF listR; int chartV[7] = {}; bool chartMinutes = false;
@@ -95,7 +96,7 @@ static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // ожидает показа P_REMIND или P_DONE
 static bool manualPending = false;
-#define APP_VERSION L"3.26"
+#define APP_VERSION L"3.27"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -913,6 +914,11 @@ static void Chime() {
 }
 
 // ---------- popup ----------
+struct StandDisplay {
+    bool blocked=false;
+    RECT work{}; // Empty when the normal saved placement applies.
+};
+static StandDisplay StandScreen();
 static void Layout(Popup *p) {
     float M = S(26), pad = S(18), ic = S(44), gap = S(14);
     float cw = p->kind == P_GAMES ? S(470) : (p->kind == P_STATS || p->kind == P_QUITS) ? S(430) : S(380);
@@ -948,7 +954,10 @@ static void Layout(Popup *p) {
     p->card = RectF(M, M, cw, ch);
     p->close = RectF(M + cw - S(12) - S(26), M + S(10), S(26), S(26));
     p->W = (int)(cw + 2 * M + 0.5f); p->H = (int)(ch + 2 * M + 0.5f);
-    RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    if(p->kind==P_REMIND||p->kind==P_DONE)p->standWork=StandScreen().work;
+    RECT wa=p->standWork;
+    bool redirected=!IsRectEmpty(&wa);
+    if(!redirected)SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     int mode = (int)GetCfg(L"Position", POS_BR), eg = (int)S(14);
     int left = wa.left - (int)M + eg, right = wa.right - (int)(cw + M) - eg;
     int top = wa.top - (int)M + eg, bottom = wa.bottom - (int)(ch + M) - eg;
@@ -962,12 +971,23 @@ static void Layout(Popup *p) {
         int cx = (int)(LONG)GetCfg(L"PosX", 0), cy = (int)(LONG)GetCfg(L"PosY", 0);
         // держим окно в пределах монитора, на котором оно было
         POINT c = { cx + p->W / 2, cy + p->H / 2 };
-        MONITORINFO mi = { sizeof mi }; GetMonitorInfoW(MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST), &mi);
-        RECT w = mi.rcWork;
+        RECT w=wa;
+        if(redirected){
+            // Do not save this fallback over the user's position on the covered screen.
+            if(!PtInRect(&w,c)){p->x=right;p->y=bottom;break;}
+        }else{
+            MONITORINFO mi={sizeof(mi)};
+            if(GetMonitorInfoW(MonitorFromPoint(c,MONITOR_DEFAULTTONEAREST),&mi))w=mi.rcWork;
+        }
         p->x = std::max((int)(w.left - M), std::min(cx, (int)(w.right - cw - M)));
         p->y = std::max((int)(w.top - M), std::min(cy, (int)(w.bottom - ch - M)));
         break; }
     default: p->x = right; p->y = bottom; break;
+    }
+    if(redirected){
+        // Keep the whole layered window, including its shadow, off the OLED panel.
+        p->x=std::max<int>(wa.left,std::min<int>(p->x,wa.right-p->W));
+        p->y=std::max<int>(wa.top,std::min<int>(p->y,wa.bottom-p->H));
     }
 }
 
@@ -1285,13 +1305,13 @@ static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); r
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
     bool ok=false;
-    if(maintenance::rollback&&maintenance::version325(maintenance::previous()))
+    if(maintenance::rollback&&maintenance::version326(maintenance::previous()))
         ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
     else {
         DeleteUrlCacheEntryW(updUrl.c_str());
         ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
     }
-    if(ok&&!(maintenance::rollback?maintenance::version325(dst):maintenance::matchesFile(dst,updDigest))){
+    if(ok&&!(maintenance::rollback?maintenance::version326(dst):maintenance::matchesFile(dst,updDigest))){
         DeleteFileW(dst.c_str());ok=false;
         Log(L"Контрольная сумма обновления не совпала. Установка отменена.");
     }
@@ -1381,8 +1401,42 @@ static void RepeatLater() {
 static void ShowPopup(Kind kind, bool manualStand=false);
 #include "workout.h"
 static void WorkoutCommand(int cmd);
-static bool blackAuto = false;
+static bool blackAuto = false, blackBoth = false;
 #include "oled.h"
+// Only break notices may use the uncovered screen. Keep OLED accounting,
+// game detection and the window-transfer snapshot independent of placement.
+static bool standDisplayValid=false;
+struct StandSearch { RECT cover{},work{}; };
+static BOOL CALLBACK FindStandDisplay(HMONITOR monitor,HDC,LPRECT,LPARAM data){
+    auto &s=*reinterpret_cast<StandSearch*>(data);
+    MONITORINFO mi={sizeof(mi)};
+    RECT overlap{};
+    if(GetMonitorInfoW(monitor,&mi)&&!IsRectEmpty(&mi.rcWork)&&
+       !IntersectRect(&overlap,&mi.rcMonitor,&s.cover)){
+        s.work=mi.rcWork;
+        return FALSE;
+    }
+    return TRUE;
+}
+static StandDisplay StandScreen(){
+    if(!oled::blackVisible())return {};
+    if(blackBoth||blackAuto)return {true,{}};
+    static StandDisplay cached;
+    if(!standDisplayValid){
+        StandSearch s;
+        if(!GetWindowRect(hBlack,&s.cover)||IsRectEmpty(&s.cover))return {true,{}};
+        EnumDisplayMonitors(nullptr,nullptr,FindStandDisplay,reinterpret_cast<LPARAM>(&s));
+        cached={IsRectEmpty(&s.work)!=FALSE,s.work};
+        standDisplayValid=true;
+    }
+    return cached;
+}
+static void RefreshStandPlacement(Popup *p){
+    Layout(p);
+    p->t=1;
+    Render(p);
+    if(IsIconic(p->hwnd)||!IsWindowVisible(p->hwnd))ShowWindow(p->hwnd,SW_SHOWNOACTIVATE);
+}
 // The queue stores delivery order. The owning subsystem can still cancel or
 // reschedule an entry while it is waiting. Play only the first eligible item.
 struct Notice { Kind kind; wstring id; int minutes=0; bool silent=false; };
@@ -1495,7 +1549,7 @@ static void ShowPopup(Kind kind, bool manualStand) {
     }
     case P_NEWS:
         p->title=L"Что нового в версии " APP_VERSION;
-        p->text=L"«Напомнить сейчас» работает даже во время матча. Если уже отдохнул, нажми «Я уже постоял» в меню возле часов.";
+        p->text=L"Если «луна» закрывает один монитор, напоминания о перерыве появятся на другом. Команда «Напомнить сейчас» тоже работает на свободном экране.";
         p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
         p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
     case P_OLED:
@@ -1548,6 +1602,7 @@ static void ShowPopup(Kind kind, bool manualStand) {
     p->autoMs = kind == P_DONE ? DONE_CLOSE_MS : kind == P_REMIND ? IGNORE_MS : kind == P_POSDEMO ? 8000 : kind == P_TIMER ? 120000 : kind == P_QUIT ? 30000 : (kind==P_NEWS||kind==P_UPDATE||(kind==P_OLED&&!oled::warning)) ? 45000 : 0;
     if (p->autoMs) SetTimer(p->hwnd, T_TICK, 100, NULL);
     if (kind == P_REMIND || kind == P_DONE) {
+        if(!IsRectEmpty(&p->standWork))Log(L"Перерыв — окно на свободном мониторе, чёрный экран сохранён");
         if (VoiceOn()) Speak(kind == P_REMIND ? 0 : 1);
         else Chime();
     }
@@ -1671,12 +1726,15 @@ static LRESULT CALLBACK PopupProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 DismissAnimated();return 0;
             }
             // Убираем уже показанное окно без повторной постановки в очередь.
-            if (!p->closing && !p->dragging && cur == p && (p->kind == P_REMIND || p->kind == P_DONE) &&
-                (oled::blackVisible() || (!p->manualStand && StandBlocked(ShouldDefer())))) {
-                bool remind = p->kind == P_REMIND;
-                cur = nullptr; DestroyWindow(h);
-                if (remind) RepeatLater();
-                return 0;
+            if (!p->closing && !p->dragging && cur == p && (p->kind == P_REMIND || p->kind == P_DONE)) {
+                auto screen=StandScreen();
+                if(screen.blocked || (!p->manualStand && StandBlocked(ShouldDefer()))){
+                    bool remind = p->kind == P_REMIND;
+                    cur = nullptr; DestroyWindow(h);
+                    if (remind) RepeatLater();
+                    return 0;
+                }
+                if(!EqualRect(&screen.work,&p->standWork))RefreshStandPlacement(p);
             }
             SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         } else if (wp == T_TICK && !p->closing) {
@@ -1741,7 +1799,7 @@ static HICON MakeBlackIcon(int sz) {
 }
 static POINT blackAutoPt;     // включён сам по бездействию
 static constexpr UINT WM_BLACK_OPEN=WM_APP+42;
-static bool blackManual=false, blackBoth=false, blackDirect=false;
+static bool blackManual=false, blackDirect=false;
 // The shell can give us focus while a launch modifier is still held.
 // Only a fresh key press or a new click should dismiss a manual cover.
 static bool BlackLaunchKey(WPARAM key,LPARAM flags){
@@ -1981,7 +2039,7 @@ static LRESULT CALLBACK BlackProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_WINDOWPOSCHANGED: {
         // DefWindowProc sends WM_SIZE and lets BlackCover finish positioning first.
         LRESULT result=DefWindowProcW(h,m,wp,lp);
-        if(h==hBlack)oled::syncBlackPause();
+        if(h==hBlack){standDisplayValid=false;oled::syncBlackPause();}
         return result;
     }
     case WM_TIMER: BlackVerify(h,wp);return 0;
@@ -2017,7 +2075,7 @@ static LRESULT CALLBACK BlackProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if(!blackAuto&&BlackLaunchKey(wp,lp))return 0;
         ShowWindow(h, SW_MINIMIZE); return 0;
     case WM_CLOSE: DestroyWindow(h); return 0;
-    case WM_DESTROY: if (hBlack == h) { BlackEnd();blackAuto=false;hBlack=NULL;oled::syncBlackPause(); } return 0;
+    case WM_DESTROY: if (hBlack == h) { BlackEnd();blackAuto=false;hBlack=NULL;standDisplayValid=false;oled::syncBlackPause(); } return 0;
     }
     return DefWindowProcW(h, m, wp, lp);
 }
@@ -2805,13 +2863,14 @@ static void ClearStandQueue() {
 }
 // A user request overrides game suppression and the post-game delay only for this popup.
 static void ShowManualStand() {
-    if(oled::blackVisible()||oled::busy||oled::finish||oled::announcing||oled::warning)return;
+    if(StandScreen().blocked||oled::busy||oled::finish||oled::announcing||oled::warning)return;
     if(cur&&(cur->dragging||cur->kind==P_OLED||cur->kind==P_QUIT))return;
     manualPending=false;
     pendingKind=-1;
     if(cur&&cur->kind==P_REMIND){
         cur->manualStand=true;
         cur->shownAt=GetTickCount();
+        RefreshStandPlacement(cur);
         SetWindowPos(cur->hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
     }else{
         if(cur&&cur->kind==P_NEWS)maintenance::news=true;
@@ -2852,9 +2911,9 @@ static void HandleCmd(HWND h, int c) {
         else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
         else if(c==Rollback){
             if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
-            if(MessageBoxW(h,L"Установить версию 3.25 и перезапустить программу? Настройки останутся в реестре. В этой версии игра может блокировать команду «Напомнить сейчас».",L"Возврат к 3.25",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(MessageBoxW(h,L"Установить версию 3.26 и перезапустить программу? Настройки останутся в реестре. Чёрный экран снова будет блокировать напоминания на обоих мониторах.",L"Возврат к 3.26",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
             if(updBusy||oled::finish||oled::busy)return;
-            rollback=true;updPopupPending=false;updVersion=L"3.25";updUrl=UPDATE_RAW L"release/Napominalka-3.25.exe";UpdStartDownload();
+            rollback=true;updPopupPending=false;updVersion=L"3.26";updUrl=UPDATE_RAW L"release/Napominalka-3.26.exe";UpdStartDownload();
             if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
         }
         return;
@@ -2864,11 +2923,15 @@ static void HandleCmd(HWND h, int c) {
         oled::command(c);return;
     }
             if (c == M_NOW) {
-                if(dueAction==ACT_DONE)return;
+                if(dueAction==ACT_DONE){Log(L"«Напомнить сейчас» — уже идёт перерыв до "+Clock(dueAt));return;}
                 ClearStandQueue();
                 dueAction=ACT_NONE;pendingKind=P_REMIND;manualPending=true;
                 ShowManualStand();
-                if(manualPending)UpdateTip();
+                if(manualPending){
+                    Log(StandScreen().blocked?L"«Напомнить сейчас» — ждём отключения чёрного экрана":
+                                             L"«Напомнить сейчас» — ждём завершения текущего действия");
+                    UpdateTip();
+                }
             }
             else if (c == M_AUTO) SetAutoStart(!AutoStartOn());
             else if (c == M_VOICE) SetVoice(!VoiceOn());
@@ -2999,7 +3062,7 @@ static void HandleCmd(HWND h, int c) {
                 sittingSince = time(NULL);
                 Schedule(WORK_MIN, ACT_REMIND);
                 if(StandBlocked(ShouldDefer()))return;
-                if(cur||oled::blackVisible())pendingKind=P_DONE;
+                if(cur||StandScreen().blocked)pendingKind=P_DONE;
                 else ShowPopup(P_DONE);
             }
             else if (c >= M_ST_MINUS && c <= M_ST_RESET) {
@@ -3538,9 +3601,9 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
-    Btn(L"История изменений",L"Версии 3.3–3.26",L"Открыть",maintenance::Changes);
+    Btn(L"История изменений",L"Версии 3.3–3.27",L"Открыть",maintenance::Changes);
     Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
-    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.25…",maintenance::Rollback);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.26…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;
@@ -3725,9 +3788,13 @@ static void dispatch(bool ready, bool standReady=false){
     if(!ready&&(!standReady||(pendingKind<0&&!training)))return;
     if(oled::busy||oled::finish||oled::announcing||oled::warning)return;
     if(!training&&notices.empty()&&!maintenance::news&&!updPopupPending)return;
-    if(oled::blackVisible())return;
+    const bool covered=oled::blackVisible();
+    if(covered){
+        if(pendingKind<0||StandScreen().blocked)return;
+        ready=false; // Select only the break. Other notices keep their delivery order.
+    }
     const bool otherWaiting=ready?!notices.empty():pendingKind>=0;
-    if(training&&WorkoutNotice(otherWaiting))return;
+    if(training&&!covered&&WorkoutNotice(otherWaiting))return;
     if(cur&&cur->kind==P_WORKOUT&&!cur->dragging&&otherWaiting){
         workout::session.popup=true;
         DismissAnimated();
@@ -3775,7 +3842,7 @@ static void LogStandWait(bool blocked, bool ready) {
     const bool match = !manualPending && GsiActive() && gsiInMatch;
     const wchar_t *reason = match ? L"идёт матч Dota 2" :
         blocked ? L"на весь экран открыто " :
-        oled::blackVisible() ? L"включён чёрный экран" :
+        StandScreen().blocked ? L"чёрный экран, нет доступного монитора" :
         (oled::busy || oled::finish || oled::announcing || oled::warning) ? L"занят модуль OLED" :
         !ready ? L"пауза 5 секунд после игры или полного экрана" : L"очередь уведомлений";
     const wchar_t *exe = blocked && !match ? FocusApp().exe.c_str() : L"";
@@ -3803,7 +3870,8 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case oled::Prepare: return oled::prepare(wp,lp);
     case oled::Result: oled::result((oled::Outcome)wp,(oled::Job)lp);HubRefresh();return 0;
-    case WM_DISPLAYCHANGE: protection::reset();oled::refresh();return 0;
+    case WM_SETTINGCHANGE: standDisplayValid=false;break;
+    case WM_DISPLAYCHANGE: standDisplayValid=false;protection::reset();oled::refresh();return 0;
     case WM_POWERBROADCAST:
         if(wp==PBT_POWERSETTINGCHANGE&&lp){
             auto *data=(POWERBROADCAST_SETTING*)lp;
