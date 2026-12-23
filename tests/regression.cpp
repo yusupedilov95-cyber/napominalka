@@ -6,8 +6,16 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <mmsystem.h>
-static unsigned sounds=0;
-static BOOL WINAPI fakePlaySound(LPCWSTR,HMODULE,DWORD){++sounds;return TRUE;}
+static unsigned sounds=0,samples=0;
+static bool failSample=false;
+static BOOL WINAPI fakePlaySound(LPCWSTR name,HMODULE,DWORD flags){
+    if(!name)return TRUE; // cancelling a prior playback isn't a sound
+    if((flags&SND_MEMORY)&&(flags&SND_ASYNC)){
+        ++samples;
+        if(failSample)return FALSE;
+    }
+    ++sounds;return TRUE;
+}
 #define PlaySoundW fakePlaySound
 #include <cstdio>
 #include <string>
@@ -81,8 +89,8 @@ static bool updates(){
     CHECK(parseUpdate(manifest,info)&&info.version==APP_VERSION);
     CHECK(maintenance::matchesFile(L"release\\Napominalka.exe",info.digest));
     CHECK(maintenance::matchesFile(L"release\\Napominalka-"+info.version+L".exe",info.digest));
-    CHECK(maintenance::version323(L"release\\Napominalka-3.23.exe"));
-    CHECK(!maintenance::version323(L"release\\Napominalka.exe"));
+    CHECK(maintenance::version324(L"release\\Napominalka-3.24.exe"));
+    CHECK(!maintenance::version324(L"release\\Napominalka.exe"));
     CHECK(!maintenance::matchesFile(chosen,info.digest));
     info.digest[0]=info.digest[0]=='f'?'0':'f';
     CHECK(!maintenance::matchesFile(L"release\\Napominalka.exe",info.digest));
@@ -283,18 +291,48 @@ static bool training(){
     CHECK(session.index==3&&session.set==2&&session.phase==Phase::Rest&&session.restMs()==90000);
     CHECK(session.next().find(L"Подход 3 из 3")!=wstring::npos);
     CHECK(menuLabel().find(L"Подход 2 из 3")!=wstring::npos);
-    DestroyWindow(hHub);
+    // The foreground exercise page suppressed the set notification through 3.24.
+    SetForegroundWindow(hHub);CHECK(GetForegroundWindow()==hHub);
+    unsigned before=sounds,oldSamples=samples;
     CHECK(session.tick(session.until));dispatch(true);
     CHECK(cur&&cur->kind==P_WORKOUT&&cur->text.find(L"Подход 2 из 3")!=wstring::npos);
+    CHECK(cur->title==L"Отдых окончен"&&cur->text.find(L"Тяга резинки сидя")!=wstring::npos);
+    CHECK(IsWindowVisible(cur->hwnd)&&GetForegroundWindow()==hHub&&sounds==before+1&&samples==oldSamples+1);
+    CHECK(playBuf.size()>44&&!memcmp(playBuf.data(),"RIFF",4)&&!memcmp(playBuf.data()+8,"WAVE",4));
+    HWND shown=cur->hwnd;
+    dispatch(true);CHECK(cur&&cur->hwnd==shown&&sounds==before+1);
     OnAction(cur,HIT_B1);
     CHECK(!cur&&session.index==3&&session.set==3&&session.phase==Phase::Rest&&session.restMs()==90000);
     CHECK(session.next().find(L"Ягодичный мост")!=wstring::npos);
-    CHECK(session.tick(session.until));dispatch(true);
+    ShowWindow(hHub,SW_MINIMIZE);CHECK(IsIconic(hHub));
+    CHECK(session.tick(session.until));dispatch(false);
+    CHECK(!cur&&session.signal&&sounds==before+1);
+    // Fullscreen browser is eligible even with a blocked general timer.
+    timerPending=true;pendingMinutes=4;dispatch(false,true);
     CHECK(cur&&cur->kind==P_WORKOUT&&cur->text.find(L"Подход 3 из 3")!=wstring::npos);
+    CHECK(sounds==before+2&&IsIconic(hHub)&&notices.size()==1);
+    dispatch(false,true);CHECK(cur&&cur->kind==P_WORKOUT&&sounds==before+2);
+    dispatch(true);CHECK(cur&&cur->kind==P_TIMER&&session.popup&&sounds==before+3);
+    DestroyWindow(cur->hwnd);dispatch(true);
+    CHECK(cur&&cur->kind==P_WORKOUT&&sounds==before+3);
+    gsiLast=GetTickCount();gsiInMatch=true;
+    SendMessageW(cur->hwnd,WM_TIMER,T_TOP,0);CHECK(!cur&&session.popup);
+    dispatch(false);CHECK(!cur&&sounds==before+3);
+    gsiLast=0;gsiInMatch=false;dispatch(true);
+    CHECK(cur&&cur->kind==P_WORKOUT&&sounds==before+3);
     OnAction(cur,HIT_CLOSE);CHECK(!cur&&session.set==3&&session.phase==Phase::Perform);
+    dispatch(true);CHECK(!cur&&sounds==before+3);
     WorkoutCommand(Open);CHECK(click(Complete));
     CHECK(session.index==4&&session.set==1&&session.phase==Phase::Rest&&session.restMs()==90000);
     CHECK(!session.act(Complete,GetTickCount64())&&session.set==1);
+    CHECK(session.tick(session.until));oled::busy=true;dispatch(true);
+    CHECK(!cur&&session.signal&&sounds==before+3);oled::busy=false;
+    WorkoutCommand(Open);CHECK(session.popup);
+    failSample=true;dispatch(true);failSample=false;
+    CHECK(cur&&cur->kind==P_WORKOUT&&sounds==before+4&&samples==oldSamples+3);
+    CHECK(cur->text.find(L"Ягодичный мост")!=wstring::npos);
+    OnAction(cur,HIT_B0);dispatch(true);CHECK(!cur&&session.index==4&&sounds==before+4);
+    puts("Foreground workout popup, minimized hub, browser, interruption, match, OLED and fallback sound OK");
     puts("Default B4, three individual 90s rests, hub, tray and popup to B5 set 1 OK");
     CHECK(session.act(Stop,GetTickCount64()));WorkoutCommand(Open);
     CHECK(click(PlanA)&&click(Whole)&&!session.bySet&&click(Sets)&&session.bySet);

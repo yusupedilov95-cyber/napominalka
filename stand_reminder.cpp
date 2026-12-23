@@ -93,7 +93,7 @@ static Popup *cur = nullptr;
 static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // ожидает показа P_REMIND или P_DONE
-#define APP_VERSION L"3.24"
+#define APP_VERSION L"3.25"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -869,12 +869,11 @@ static const wchar_t *VOICE_NAMES[] = { L"Арина", L"Виктория", L"Т
 static const int VOICE_COUNT = 7;
 static const int VOLUMES[] = { 25, 50, 75, 100 };
 static std::vector<BYTE> playBuf;
-static void PlayClip(int voiceIdx, int phrase) {
-    if (voiceIdx < 0 || voiceIdx >= VOICE_COUNT) voiceIdx = 0;
-    HRSRC r = FindResourceW(hInst, MAKEINTRESOURCEW(phrase < 2 ? 100 + voiceIdx * 2 + phrase : 200 + voiceIdx), (LPCWSTR)RT_RCDATA);
-    if (!r) return;
+static bool PlaySample(int resource) {
+    HRSRC r = FindResourceW(hInst, MAKEINTRESOURCEW(resource), (LPCWSTR)RT_RCDATA);
+    if (!r) return false;
     HGLOBAL g = LoadResource(hInst, r); DWORD n = SizeofResource(hInst, r);
-    const BYTE *src = (const BYTE *)LockResource(g); if (!src || n < 44) return;
+    const BYTE *src = (const BYTE *)LockResource(g); if (!src || n < 44) return false;
     PlaySoundW(NULL, NULL, 0);                     // остановить предыдущее
     playBuf.assign(src, src + n);
     float vol = std::max(0, std::min(100, (int)GetCfg(L"Volume", 50))) / 100.0f;
@@ -890,7 +889,11 @@ static void PlayClip(int voiceIdx, int phrase) {
         }
         pos += 8 + sz + (sz & 1);
     }
-    PlaySoundW((LPCWSTR)playBuf.data(), NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+    return PlaySoundW((LPCWSTR)playBuf.data(), NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT)!=FALSE;
+}
+static void PlayClip(int voiceIdx, int phrase) {
+    if (voiceIdx < 0 || voiceIdx >= VOICE_COUNT) voiceIdx = 0;
+    PlaySample(phrase < 2 ? 100 + voiceIdx * 2 + phrase : 200 + voiceIdx);
 }
 static void Speak(int phrase) { PlayClip((int)GetCfg(L"VoiceIdx", 0), phrase); }
 static void Chime() {
@@ -1271,13 +1274,13 @@ static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); r
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
     bool ok=false;
-    if(maintenance::rollback&&maintenance::version323(maintenance::previous()))
+    if(maintenance::rollback&&maintenance::version324(maintenance::previous()))
         ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
     else {
         DeleteUrlCacheEntryW(updUrl.c_str());
         ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
     }
-    if(ok&&!(maintenance::rollback?maintenance::version323(dst):maintenance::matchesFile(dst,updDigest))){
+    if(ok&&!(maintenance::rollback?maintenance::version324(dst):maintenance::matchesFile(dst,updDigest))){
         DeleteFileW(dst.c_str());ok=false;
         Log(L"Контрольная сумма обновления не совпала. Установка отменена.");
     }
@@ -1381,6 +1384,8 @@ static wstring showCustomId;
 namespace protection {static void reset();}
 static void ShowPopup(Kind kind) {
     protection::reset();
+    if (cur && cur->kind==P_WORKOUT && kind!=P_WORKOUT && !cur->closing)
+        workout::session.popup=true; // restore after the interrupting notice, without replaying audio
     if (cur && cur->kind == P_REMIND && kind != P_REMIND && kind != P_DONE && kind != P_QUIT)
         RepeatLater();  // таймер или статистика вытеснили напоминание
     if (cur && !cur->closing && (cur->kind==P_CUSTOM||cur->kind==P_TIMER)) deferVisibleNotice(*cur);
@@ -1470,15 +1475,15 @@ static void ShowPopup(Kind kind) {
     case P_WORKOUT: {
         const auto &s=workout::session;
         p->label=s.title()+L"  ·  "+std::to_wstring(s.index+1)+L" / "+std::to_wstring(workout::count);
-        p->title=s.item().name;
-        p->text=(s.bySet?s.setLabel()+L"\n":wstring())+s.target();
+        p->title=L"Отдых окончен";
+        p->text=wstring(s.item().name)+L"\n"+(s.bySet?s.setLabel()+L"\n":wstring())+s.target();
         p->text2=s.bySet?L"Отметь подход, когда закончишь.":L"Выполни все подходы и нажми «Готово».";
         p->glyph=G_PERSON;p->c1=Color(255,61,220,151);p->c2=Color(255,20,158,168);
         p->nb=2;p->btn[0]={{},L"Открыть",false};p->btn[1]={{},L"Готово",true};break;
     }
     case P_NEWS:
         p->title=L"Что нового в версии " APP_VERSION;
-        p->text=L"Тренировки A и B начинаются в режиме «По подходам». Отмечай каждый подход отдельно. Упражнение сменится после последнего подхода.";
+        p->text=L"После отдыха звучит сигнал и появляется окно «Отдых окончен» с названием упражнения и номером подхода. Это работает и на открытой странице тренировки.";
         p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
         p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
     case P_OLED:
@@ -1636,7 +1641,7 @@ static LRESULT CALLBACK PopupProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             Render(p);
             if (el >= 1) { KillTimer(h, T_ANIM); if (p->closing) DestroyWindow(h); }
         } else if (wp == T_TOP) {
-            if(!p->closing&&cur==p&&p->kind==P_WORKOUT&&(ShouldDefer()||oled::blackVisible())){
+            if(!p->closing&&cur==p&&p->kind==P_WORKOUT&&(StandBlocked(ShouldDefer())||oled::blackVisible())){
                 workout::session.popup=true;DismissAnimated();return 0;
             }
             if(!p->closing&&cur==p&&!p->dragging&&(p->kind==P_TIMER||p->kind==P_CUSTOM)&&
@@ -2809,9 +2814,9 @@ static void HandleCmd(HWND h, int c) {
         else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
         else if(c==Rollback){
             if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
-            if(MessageBoxW(h,L"Установить версию 3.23 и перезапустить программу? Настройки останутся в реестре. В тренировках снова будет выбран режим «По упражнениям».",L"Возврат к 3.23",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(MessageBoxW(h,L"Установить версию 3.24 и перезапустить программу? Настройки останутся в реестре. Вернётся прежний способ уведомления о конце отдыха.",L"Возврат к 3.24",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
             if(updBusy||oled::finish||oled::busy)return;
-            rollback=true;updPopupPending=false;updVersion=L"3.23";updUrl=UPDATE_RAW L"release/Napominalka-3.23.exe";UpdStartDownload();
+            rollback=true;updPopupPending=false;updVersion=L"3.24";updUrl=UPDATE_RAW L"release/Napominalka-3.24.exe";UpdStartDownload();
             if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
         }
         return;
@@ -3491,9 +3496,9 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
-    Btn(L"История изменений",L"Версии 3.3–3.24",L"Открыть",maintenance::Changes);
+    Btn(L"История изменений",L"Версии 3.3–3.25",L"Открыть",maintenance::Changes);
     Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
-    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.23…",maintenance::Rollback);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.24…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;
@@ -3638,7 +3643,6 @@ static void WorkoutCommand(int cmd){
     if(cmd==Open){
         hubTab=workoutTab;hubScroll[workoutTab]=0;
         if(cur&&cur->kind==P_WORKOUT)DismissAnimated();
-        s.popup=false;
         HubShow();return;
     }
     if(cmd==Stop&&s.running()&&MessageBoxW(hHub,L"Вернуться к выбору упражнений и сбросить текущую тренировку?",
@@ -3650,15 +3654,20 @@ static void WorkoutCommand(int cmd){
     if(s.phase==Phase::Finished){hubTab=workoutTab;HubShow();}
     HubRefresh();
 }
-static bool WorkoutNotice(){
+static bool WorkoutNotice(bool otherWaiting){
     auto &s=workout::session;
     if(s.phase!=workout::Phase::Perform||(!s.signal&&!s.popup))return false;
-    // One signal per rest, including when the exercise page is already visible.
-    bool sounded=s.signal;
-    if(sounded){s.signal=false;Chime();}
-    if(hHub&&hubTab==workoutTab&&!IsIconic(hHub)&&GetForegroundWindow()==hHub)s.popup=false;
-    if(s.popup&&!cur&&notices.empty()){
+    // Sound once at the deadline. The popup may have to wait for another
+    // notification, but an open workout page must never consume it.
+    const bool sounded=s.signal;
+    if(sounded){
+        s.signal=false;
+        if(!PlaySample(207))Chime();
+        Log(s.title()+L" — отдых окончен, "+s.position());
+    }
+    if(s.popup&&!cur&&!otherWaiting){
         s.popup=false;ShowPopup(P_WORKOUT);
+        return true;
     }
     return sounded;
 }
@@ -3669,13 +3678,17 @@ static void dispatch(bool ready, bool standReady=false){
     if(timerPending){notices.push_back({P_TIMER,L"",pendingMinutes?pendingMinutes:timerFiredMin});pendingMinutes=0;timerPending=false;}
     for(auto &id:remQueue)if(!pending(P_CUSTOM,id))notices.push_back({P_CUSTOM,id});
     if(pendingKind>=0&&!pending((Kind)pendingKind))notices.push_back({(Kind)pendingKind,L""});
-    if(!ready&&(!standReady||pendingKind<0))return;
-    if(oled::busy||oled::finish||oled::announcing||oled::warning)return;
     const bool training=workout::session.signal||workout::session.popup;
+    if(!ready&&(!standReady||(pendingKind<0&&!training)))return;
+    if(oled::busy||oled::finish||oled::announcing||oled::warning)return;
     if(!training&&notices.empty()&&!maintenance::news&&!updPopupPending)return;
     if(oled::blackVisible())return;
-    if(ready&&training&&WorkoutNotice())return;
-    if(cur&&cur->kind==P_WORKOUT&&!notices.empty())DismissAnimated();
+    const bool otherWaiting=ready?!notices.empty():pendingKind>=0;
+    if(training&&WorkoutNotice(otherWaiting))return;
+    if(cur&&cur->kind==P_WORKOUT&&!cur->dragging&&otherWaiting){
+        workout::session.popup=true;
+        DismissAnimated();
+    }
     if(cur&&(cur->dragging||(cur->kind!=P_STATS&&cur->kind!=P_POSDEMO&&cur->kind!=P_GAMES&&cur->kind!=P_QUITS)))return;
     while(!notices.empty()){
         auto it=notices.begin();
