@@ -252,7 +252,12 @@ static void confirm(bool estimated=false){
 }
 // Track only windows originally on ASUS. A window property disappears on destruction,
 // so a recycled HWND cannot accidentally receive another application's placement.
-struct Saved { HWND w; DWORD pid; WINDOWPLACEMENT placement; bool opera; unsigned retries=0; };
+struct Saved {
+    HWND w; DWORD pid; WINDOWPLACEMENT placement; bool opera;
+    unsigned retries=0;
+    bool fullscreen=false;
+    bool waiting=false; // candidate marked at the click, no move attempted yet
+};
 static std::vector<Saved> moved;
 static const wchar_t *marker=L"StandReminder.OledMove.3.5";
 static HANDLE token=nullptr;
@@ -292,23 +297,43 @@ static bool manualCandidate(Saved &s,LONG_PTR style){
     s.opera=exe==L"opera.exe"||exe==L"opera_gx.exe";
     return true;
 }
-static BOOL CALLBACK collect(HWND w,LPARAM manual){
-    if(!IsWindowVisible(w)||w==GetShellWindow()||
-       MonitorFromWindow(w,MONITOR_DEFAULTTONULL)!=source)return TRUE;
-    auto style=GetWindowLongPtrW(w,GWL_STYLE),ex=GetWindowLongPtrW(w,GWL_EXSTYLE);
-    if((style&WS_CHILD)||(ex&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE)))return TRUE;
-    // Some standalone app windows have an invisible owner. Exclude transient popups.
+static bool operaFullscreen(HWND w){
+    MONITORINFO mi={sizeof(mi)};
+    RECT bounds{};
+    return !IsIconic(w)&&!IsZoomed(w)&&GetWindowRect(w,&bounds)&&
+           GetMonitorInfoW(source,&mi)&&coversPanel(bounds,mi.rcMonitor);
+}
+static bool transferHidden(HWND w,LONG_PTR style,LONG_PTR ex,bool operaFull){
+    if(!IsWindowVisible(w)||(style&WS_CHILD)||(ex&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE)))return true;
     HWND owner=GetWindow(w,GW_OWNER);
-    if(owner&&!(ex&WS_EX_APPWINDOW)&&(IsWindowVisible(owner)||!(style&WS_SYSMENU)))return TRUE;
+    if(owner&&!(ex&WS_EX_APPWINDOW)&&(IsWindowVisible(owner)||(!(style&WS_SYSMENU)&&!operaFull)))return true;
+    DWORD cloaked=0;
+    return SUCCEEDED(DwmGetWindowAttribute(w,DWMWA_CLOAKED,&cloaked,sizeof cloaked))&&cloaked;
+}
+static BOOL CALLBACK collect(HWND w,LPARAM manual){
+    if(w==GetShellWindow()||(!manual&&!IsWindowVisible(w)))return TRUE;
     wchar_t cls[128]={};GetClassNameW(w,cls,128);
+    const bool browserFrame=manual&&!wcscmp(cls,L"Chrome_WidgetWin_1");
+    if((!browserFrame&&!IsWindowVisible(w))||MonitorFromWindow(w,MONITOR_DEFAULTTONULL)!=source)return TRUE;
     if(!wcscmp(cls,L"Progman")||!wcscmp(cls,L"WorkerW")||!wcsncmp(cls,L"Shell_",6)||
        !wcscmp(cls,L"StandPopup")||!wcscmp(cls,L"StandBlackScreen"))return TRUE;
-    DWORD cloaked=0;
-    if(SUCCEEDED(DwmGetWindowAttribute(w,DWMWA_CLOAKED,&cloaked,sizeof cloaked))&&cloaked)return TRUE;
+    auto style=GetWindowLongPtrW(w,GWL_STYLE),ex=GetWindowLongPtrW(w,GWL_EXSTYLE);
+    if((style&WS_CHILD)||(!browserFrame&&transferHidden(w,style,ex,false)))return TRUE;
     Saved s={};s.w=w;s.placement.length=sizeof(WINDOWPLACEMENT);
     GetWindowThreadProcessId(w,&s.pid);
     if(manual&&!manualCandidate(s,style))return TRUE;
-    if(GetWindowPlacement(w,&s.placement)&&SetPropW(w,marker,token))moved.push_back(s);
+    s.fullscreen=s.opera&&operaFullscreen(w);
+    if(browserFrame&&transferHidden(w,style,ex,s.fullscreen)){
+        // A Chromium frame may change its visibility and styles during activation.
+        // Never include a new HWND on a later pass or move a persistent utility window.
+        RECT bounds{};
+        if(!s.opera||IsIconic(w)||!GetWindowRect(w,&bounds)||
+           bounds.right-bounds.left<320||bounds.bottom-bounds.top<180)return TRUE;
+        s.waiting=true;
+    }
+    bool saved=GetWindowPlacement(w,&s.placement)!=FALSE;
+    if(!saved&&s.opera&&browserFrame)s.waiting=true;
+    if((saved||s.waiting)&&SetPropW(w,marker,token))moved.push_back(s);
     else {
         DWORD err=GetLastError();++skipped;
         if(s.opera)Log(L"Луна: Opera — нет доступа к окну, код "+std::to_wstring(err));
@@ -318,6 +343,15 @@ static BOOL CALLBACK collect(HWND w,LPARAM manual){
 static bool alive(const Saved &s){
     DWORD pid=0;GetWindowThreadProcessId(s.w,&pid);
     return pid==s.pid&&GetPropW(s.w,marker)==token;
+}
+static bool readyOpera(Saved &s){
+    if(!s.waiting||!alive(s)||IsIconic(s.w)||MonitorFromWindow(s.w,MONITOR_DEFAULTTONULL)!=source)return false;
+    s.fullscreen=operaFullscreen(s.w);
+    if(transferHidden(s.w,GetWindowLongPtrW(s.w,GWL_STYLE),GetWindowLongPtrW(s.w,GWL_EXSTYLE),s.fullscreen))return false;
+    s.placement.length=sizeof(WINDOWPLACEMENT);
+    if(!GetWindowPlacement(s.w,&s.placement))return false;
+    s.waiting=false;
+    return true;
 }
 static RECT fit(RECT r,RECT from,RECT to){
     LONG width=std::min(r.right-r.left,to.right-to.left);
@@ -348,11 +382,27 @@ static bool place(const Saved &s,RECT to,bool back){
 static bool operaWide(const Saved &s){
     return s.opera&&s.placement.showCmd==SW_SHOWMAXIMIZED;
 }
-static bool operaMove(const Saved &s,HMONITOR destination){
+static bool operaMove(const Saved &s,HMONITOR destination,bool placementFirst=false){
     MONITORINFO mi={sizeof(mi)};
-    if(!GetMonitorInfoW(destination,&mi)||IsRectEmpty(&mi.rcWork)||!alive(s))return false;
-    if(IsZoomed(s.w)||IsIconic(s.w))ShowWindowAsync(s.w,SW_SHOWNOACTIVATE);
-    RECT r=mi.rcWork;
+    if(s.waiting||!GetMonitorInfoW(destination,&mi)||IsRectEmpty(&mi.rcWork)||!alive(s)||IsIconic(s.w))return false;
+    RECT r=s.fullscreen?mi.rcMonitor:mi.rcWork;
+    if(!s.fullscreen&&!operaWide(s)){
+        RECT work={mi.rcMonitor.left,mi.rcMonitor.top,mi.rcMonitor.left+mi.rcWork.right-mi.rcWork.left,
+                   mi.rcMonitor.top+mi.rcWork.bottom-mi.rcWork.top};
+        r=fit(s.placement.rcNormalPosition,original,work);
+        OffsetRect(&r,mi.rcWork.left-work.left,mi.rcWork.top-work.top);
+    }
+    if(placementFirst&&!s.fullscreen){
+        // Some browsers accept SetWindowPos but go back to their old maximized bounds.
+        WINDOWPLACEMENT normal=s.placement;
+        normal.flags=WPF_ASYNCWINDOWPLACEMENT;
+        normal.showCmd=SW_SHOWNOACTIVATE;
+        normal.ptMaxPosition={-1,-1};normal.ptMinPosition={-1,-1};
+        normal.rcNormalPosition=r;
+        OffsetRect(&normal.rcNormalPosition,mi.rcMonitor.left-mi.rcWork.left,mi.rcMonitor.top-mi.rcWork.top);
+        if(SetWindowPlacement(s.w,&normal))return true;
+    }
+    if(IsZoomed(s.w))ShowWindowAsync(s.w,SW_SHOWNOACTIVATE);
     return SetWindowPos(s.w,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,
         SWP_NOZORDER|SWP_NOOWNERZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS)!=FALSE;
 }
@@ -373,12 +423,15 @@ static bool shift(Pair p,bool manual=false){
     EnumWindows(collect,manual);
     unsigned rejected=0;
     for(const auto &s:moved){
-        if(operaWide(s)&&operaMove(s,p.other))continue;
+        if(s.waiting)continue;
+        if(s.opera&&s.placement.showCmd!=SW_SHOWMINIMIZED&&operaMove(s,p.other))continue;
         if(!place(s,dest,false))++rejected;
     }
     if(skipped||rejected)Log(L"Перенос: не удалось сохранить окон — "+std::to_wstring(skipped)+
         L", Windows отклонила перемещение — "+std::to_wstring(rejected));
-    Log(L"Перенос: сохранено окон — "+std::to_wstring(moved.size()));
+    auto waiting=std::count_if(moved.begin(),moved.end(),[](const Saved &s){return s.waiting;});
+    Log(L"Перенос: сохранено окон — "+std::to_wstring(moved.size()-waiting));
+    if(waiting)Log(L"Луна: временно недоступных окон Opera — "+std::to_wstring(waiting));
     return true;
 }
 // Manual blackout and pixel cleaning never own the same snapshot at once.
@@ -418,7 +471,7 @@ static bool restoreWindows(HMONITOR destination){
         // Retry only rejected manual returns. Never move a restored window twice.
         std::vector<Saved> pending;
         for(auto &s:moved)if(alive(s)){
-            if(!place(s,to,true)&&!blackReturnNormal(s,destination,to)){
+            if(!s.waiting&&!place(s,to,true)&&!blackReturnNormal(s,destination,to)){
                 if(blackTransfer&&s.retries<2){
                     ++s.retries;pending.push_back(s);continue;
                 }

@@ -30,6 +30,15 @@ static int WINAPI testDialog(HWND,LPCWSTR msg,LPCWSTR,UINT flags){
 #define GetOpenFileNameW selectTestFile
 #define GetSaveFileNameW selectTestFile
 #define MessageBoxW testDialog
+// Only the windows we create for operaTransfer are treated as browser/game windows.
+static const wchar_t *testImage=nullptr;
+static BOOL WINAPI testProcessImage(HANDLE proc,DWORD flags,LPWSTR out,PDWORD len){
+    if(!testImage||GetProcessId(proc)!=GetCurrentProcessId())
+        return QueryFullProcessImageNameW(proc,flags,out,len);
+    if(wcslen(testImage)>=*len)return FALSE;
+    wcscpy(out,testImage);*len=(DWORD)wcslen(out);return TRUE;
+}
+#define QueryFullProcessImageNameW testProcessImage
 #include "../stand_reminder.cpp"
 #define CHECK(x) do { if(!(x)){printf("FAIL %d: %s\n",__LINE__,#x);return false;} }while(0)
 static std::string readBytes(const wchar_t *path){
@@ -89,8 +98,8 @@ static bool updates(){
     CHECK(parseUpdate(manifest,info)&&info.version==APP_VERSION);
     CHECK(maintenance::matchesFile(L"release\\Napominalka.exe",info.digest));
     CHECK(maintenance::matchesFile(L"release\\Napominalka-"+info.version+L".exe",info.digest));
-    CHECK(maintenance::version326(L"release\\Napominalka-3.26.exe"));
-    CHECK(!maintenance::version326(L"release\\Napominalka.exe"));
+    CHECK(maintenance::version327(L"release\\Napominalka-3.27.exe"));
+    CHECK(!maintenance::version327(L"release\\Napominalka.exe"));
     CHECK(!maintenance::matchesFile(chosen,info.digest));
     info.digest[0]=info.digest[0]=='f'?'0':'f';
     CHECK(!maintenance::matchesFile(L"release\\Napominalka.exe",info.digest));
@@ -345,6 +354,61 @@ static bool oledClock(){
     puts("OLED 50 minutes preserved across 2 hours, coverage, pause, save, return and close OK");
     return true;
 }
+static bool operaTransfer(){
+    using namespace oled;
+    CHECK(!hBlack&&moved.empty()&&!blackTransfer);
+    WNDCLASSW wc={};wc.hInstance=hInst;wc.lpfnWndProc=DefWindowProcW;wc.lpszClassName=L"Chrome_WidgetWin_1";
+    CHECK(RegisterClassW(&wc));
+    auto frame=[&](int x,int y,int w,int h,DWORD style,DWORD ex=0,HWND owner=nullptr){
+        return CreateWindowExW(ex,wc.lpszClassName,L"",style,x,y,w,h,owner,nullptr,hInst,nullptr);
+    };
+    source=BlackPrimary();original=workspace(source);token=(HANDLE)(ULONG_PTR)(GetTickCount64()|1);
+    Pair pair{};pair.asus=source;EnumDisplayMonitors(nullptr,nullptr,BlackMonitor,(LPARAM)&pair);
+    MONITORINFO mi={sizeof(mi)};CHECK(GetMonitorInfoW(source,&mi));
+    auto owner=frame(0,0,20,20,WS_POPUP);
+    auto video=frame(0,0,mi.rcMonitor.right,mi.rcMonitor.bottom,WS_POPUP|WS_VISIBLE,0,owner);
+    auto main=frame(30,50,540,360,WS_OVERLAPPEDWINDOW|WS_VISIBLE,WS_EX_NOACTIVATE);
+    auto utility=frame(60,70,480,300,WS_POPUP|WS_VISIBLE,WS_EX_TOOLWINDOW);
+    CHECK(owner&&video&&main&&utility);
+    testImage=L"C:\\Games\\TslGame.exe";collect(video,TRUE);
+    testImage=L"C:\\Games\\dota2.exe";collect(main,TRUE);
+    CHECK(moved.empty()&&!GetPropW(video,marker)&&!GetPropW(main,marker));
+    testImage=L"C:\\Apps\\opera.exe";collect(video,TRUE);
+    CHECK(moved.size()==1&&moved[0].fullscreen&&!moved[0].waiting);
+    testImage=L"C:\\Apps\\opera_gx.exe";collect(main,TRUE);collect(utility,TRUE);
+    CHECK(moved.size()==3&&moved[1].waiting&&moved[2].waiting);
+    CHECK(!readyOpera(moved[1])&&!readyOpera(moved[2]));
+    SetWindowLongPtrW(main,GWL_EXSTYLE,GetWindowLongPtrW(main,GWL_EXSTYLE)&~WS_EX_NOACTIVATE);
+    CHECK(readyOpera(moved[1])&&!moved[1].waiting);
+    testImage=nullptr;
+    if(pair.count==2){
+        MONITORINFO target={sizeof(target)};CHECK(GetMonitorInfoW(pair.other,&target));
+        auto left=frame(target.rcWork.left+20,target.rcWork.top+20,440,260,WS_OVERLAPPEDWINDOW|WS_VISIBLE);
+        CHECK(left);collect(left,TRUE);CHECK(moved.size()==3&&!GetPropW(left,marker));
+        hBlack=CreateWindowW(L"STATIC",L"",WS_POPUP|WS_VISIBLE,0,0,100,100,nullptr,nullptr,hInst,nullptr);
+        CHECK(hBlack);blackManual=blackTransfer=true;blackTarget=pair.other;
+        CHECK(operaMove(moved[0],blackTarget)&&operaMove(moved[1],blackTarget));
+        auto onOther=[&](HWND w){return MonitorFromWindow(w,MONITOR_DEFAULTTONULL)==pair.other;};
+        CHECK(onOther(video)&&onOther(main)&&!onOther(utility));
+        RECT rect{};CHECK(GetWindowRect(video,&rect)&&EqualRect(&rect,&target.rcMonitor));
+        auto fresh=frame(80,90,500,300,WS_OVERLAPPEDWINDOW|WS_VISIBLE);
+        blackCheckId=SetTimer(hBlack,++blackSerial,220,nullptr);
+        for(int i=0;i<5;i++){
+            CHECK(blackCheckId);
+            // A browser can snap back after the old final check at 1020 ms.
+            if(i==3)CHECK(SetWindowPos(main,nullptr,30,50,540,360,SWP_NOACTIVATE|SWP_NOZORDER));
+            BlackVerify(hBlack,blackCheckId);
+            CHECK(onOther(main)&&onOther(video)&&!onOther(utility)&&!onOther(fresh));
+        }
+        CHECK(!blackCheckId&&onOther(left)&&!GetPropW(fresh,marker));
+        BlackEnd();CHECK(!blackTransfer&&moved.empty()&&!onOther(video)&&!onOther(main)&&onOther(left));
+        DestroyWindow(hBlack);hBlack=nullptr;DestroyWindow(left);DestroyWindow(fresh);
+    }else CHECK(restoreWindows(source));
+    CHECK(!GetPropW(utility,marker)&&!GetPropW(main,marker)&&!GetPropW(video,marker));
+    DestroyWindow(utility);DestroyWindow(main);DestroyWindow(video);DestroyWindow(owner);
+    UnregisterClassW(wc.lpszClassName,hInst);
+    puts("Opera eligibility, temporary styles, fullscreen, game exclusion and cleanup OK");return true;
+}
 static bool training(){
     using namespace workout;
     constexpr int expected[2][11]={{120,120,120,120,120,90,60,90,60,60,60},
@@ -475,7 +539,7 @@ static bool run(){
     WNDCLASSW wc={};wc.hInstance=hInst;wc.lpfnWndProc=testProc;wc.lpszClassName=L"ReminderTest";
     CHECK(RegisterClassW(&wc));wc.lpfnWndProc=PopupProc;wc.lpszClassName=L"StandPopup";CHECK(RegisterClassW(&wc));
     hMain=CreateWindowW(L"ReminderTest",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,hInst,nullptr);
-    CHECK(hMain&&stats()&&updates()&&game()&&popups()&&manualBreaks()&&browserBreaks()&&coveredBreaks()&&oledClock()&&training());return true;
+    CHECK(hMain&&stats()&&updates()&&game()&&popups()&&manualBreaks()&&browserBreaks()&&coveredBreaks()&&oledClock()&&operaTransfer()&&training());return true;
 }
 int main(){
     setbuf(stdout,nullptr);

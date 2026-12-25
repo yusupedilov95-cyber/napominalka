@@ -96,7 +96,7 @@ static time_t dueAt; static int dueAction = ACT_NONE;
 static time_t timerEnd = 0; static int timerMin = 4, timerFiredMin = 4; static bool timerPending = false; static int pendingMinutes=0;   // таймер
 static int pendingKind = -1;            // ожидает показа P_REMIND или P_DONE
 static bool manualPending = false;
-#define APP_VERSION L"3.27"
+#define APP_VERSION L"3.28"
 #define UPDATE_REPO L"yusupedilov95-cyber/napominalka"
 #define APP_CREATED L"13 ноября 2026 г."
 static float sc = 1.0f;
@@ -1305,13 +1305,13 @@ static wstring ExePath() { wchar_t p[1024]; GetModuleFileNameW(NULL, p, 1024); r
 static DWORD WINAPI UpdDownloadThread(LPVOID) {
     wstring dst = ExePath() + L".new"; DeleteFileW(dst.c_str());
     bool ok=false;
-    if(maintenance::rollback&&maintenance::version326(maintenance::previous()))
+    if(maintenance::rollback&&maintenance::version327(maintenance::previous()))
         ok=CopyFileW(maintenance::previous().c_str(),dst.c_str(),TRUE);
     else {
         DeleteUrlCacheEntryW(updUrl.c_str());
         ok = URLDownloadToFileW(NULL, updUrl.c_str(), dst.c_str(), BINDF_GETNEWESTVERSION, NULL) == S_OK;
     }
-    if(ok&&!(maintenance::rollback?maintenance::version326(dst):maintenance::matchesFile(dst,updDigest))){
+    if(ok&&!(maintenance::rollback?maintenance::version327(dst):maintenance::matchesFile(dst,updDigest))){
         DeleteFileW(dst.c_str());ok=false;
         Log(L"Контрольная сумма обновления не совпала. Установка отменена.");
     }
@@ -1549,7 +1549,7 @@ static void ShowPopup(Kind kind, bool manualStand) {
     }
     case P_NEWS:
         p->title=L"Что нового в версии " APP_VERSION;
-        p->text=L"Если «луна» закрывает один монитор, напоминания о перерыве появятся на другом. Команда «Напомнить сейчас» тоже работает на свободном экране.";
+        p->text=L"После нажатия на луну программа проверяет, оказалась ли Opera на втором мониторе. Если окно осталось или вернулось на основной экран, программа повторит перенос.";
         p->glyph=G_CHECK;p->c1=Color(255,61,220,151);p->c2=Color(255,5,150,105);
         p->nb=2;p->btn[0]={{},L"Закрыть",false};p->btn[1]={{},L"История",true};break;
     case P_OLED:
@@ -1832,10 +1832,11 @@ static UINT_PTR blackCheckId=0,blackSerial=100;
 static HMONITOR blackTarget=nullptr;
 static unsigned blackPass=0;
 static HWND blackPrevious=nullptr,blackFront=nullptr;
+static bool blackFrontMoved=false;
 static DWORD blackInput=0;
 static void BlackCancelCheck(){
     if(blackCheckId&&hBlack)KillTimer(hBlack,blackCheckId);
-    blackCheckId=0;blackTarget=nullptr;blackPass=0;blackFront=nullptr;
+    blackCheckId=0;blackTarget=nullptr;blackPass=0;blackFront=nullptr;blackFrontMoved=false;
 }
 static void BlackPickFront(){
     LASTINPUTINFO input={sizeof(input)};
@@ -1844,10 +1845,10 @@ static void BlackPickFront(){
     // WM_ACTIVATE can identify the previous app even after the taskbar took focus.
     // Fall back to the source stack saved before any moves.
     for(const auto &s:oled::moved){
-        if(s.placement.showCmd==SW_SHOWMINIMIZED||!oled::alive(s)||
+        if(s.waiting||s.placement.showCmd==SW_SHOWMINIMIZED||!oled::alive(s)||
            (GetWindowLongPtrW(s.w,GWL_EXSTYLE)&WS_EX_TOPMOST))continue;
         if(!blackFront)blackFront=s.w;
-        if(oled::operaWide(s)&&!wideOpera)wideOpera=s.w;
+        if((oled::operaWide(s)||s.fullscreen)&&!wideOpera)wideOpera=s.w;
         if(s.w==blackPrevious)blackFront=s.w;
     }
     if(wideOpera&&blackFront!=blackPrevious)blackFront=wideOpera;
@@ -1899,6 +1900,7 @@ static void BlackRaiseFront(bool verify=false){
 static void BlackReportOpera(){
     for(const auto &s:oled::moved)if(s.opera&&s.placement.showCmd!=SW_SHOWMINIMIZED){
         if(!oled::alive(s)){Log(L"Луна: Opera — исходное окно недоступно");continue;}
+        if(s.waiting){Log(L"Луна: Opera — окно осталось скрытым или служебным, перенос пропущен");continue;}
         RECT r={};GetWindowRect(s.w,&r);
         BlackOverlap check={s.w,r,false};
         EnumWindows(BlackAbove,(LPARAM)&check);
@@ -1916,17 +1918,37 @@ static void BlackVerify(HWND h,UINT_PTR id){
        !IsWindowVisible(h)||BlackPrimary()!=oled::source)return;
     RECT dest=oled::workspace(blackTarget);
     if(IsRectEmpty(&dest))return;
+    // The two late passes are only for the Opera windows marked on this click.
+    // No polling after the last pass, even if an application refuses the move.
+    constexpr unsigned nextDelay[]={300,500,700,900};
+    constexpr unsigned lastPass=sizeof(nextDelay)/sizeof(*nextDelay);
     unsigned pending=0;
-    for(const auto &s:oled::moved){
-        if(!oled::alive(s)||!IsWindowVisible(s.w))continue;
-        HMONITOR current=MonitorFromWindow(s.w,MONITOR_DEFAULTTONULL);
-        if(oled::operaWide(s)){
-            if(current!=blackTarget||IsIconic(s.w)){
-                ++pending;
-                if(blackPass<2&&!IsIconic(s.w))oled::operaMove(s,blackTarget);
+    bool checkOpera=false;
+    const bool verifyFront=blackPass<=2||blackFrontMoved;
+    blackFrontMoved=false;
+    for(auto &s:oled::moved){
+        if(!oled::alive(s))continue;
+        if(s.opera&&s.placement.showCmd!=SW_SHOWMINIMIZED){
+            checkOpera=true;
+            if(s.waiting){
+                if(blackPass>=lastPass||!oled::readyOpera(s))continue;
+                Log(L"Луна: окно Opera стало доступно после включения чёрного экрана");
+                if(!blackFront||s.w==blackPrevious)blackFront=s.w;
+            }
+            if(!IsWindowVisible(s.w)||IsIconic(s.w))continue;
+            HMONITOR monitor=MonitorFromWindow(s.w,MONITOR_DEFAULTTONULL);
+            if(monitor==blackTarget)continue;
+            ++pending;
+            if(monitor==oled::source&&blackPass<lastPass&&!(GetAsyncKeyState(VK_LBUTTON)&0x8000)){
+                if(blackPass>=2)Log(L"Луна: Opera на основном экране, повторяю перенос");
+                if(s.w==blackFront)blackFrontMoved=true;
+                if(!oled::operaMove(s,blackTarget,blackPass==0||blackPass==2))
+                    Log(L"Луна: Windows отклонила перенос Opera, код "+std::to_wstring(GetLastError()));
             }
             continue;
         }
+        if(blackPass>2||!IsWindowVisible(s.w))continue;
+        HMONITOR current=MonitorFromWindow(s.w,MONITOR_DEFAULTTONULL);
         if(current==blackTarget){
             if(blackPass&&s.placement.showCmd==SW_SHOWMAXIMIZED&&!IsZoomed(s.w)&&!IsIconic(s.w))
                 ShowWindowAsync(s.w,SW_SHOWMAXIMIZED);
@@ -1956,11 +1978,13 @@ static void BlackVerify(HWND h,UINT_PTR id){
                 SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS);
         }
     }
-    BlackRaiseFront(true);
-    if(blackPass>=2||(!pending&&!blackFront))BlackReportOpera();
-    if(!pending&&(!blackFront||blackPass>=2))return;
-    if(++blackPass<=2)blackCheckId=SetTimer(h,++blackSerial,blackPass==1?300:500,nullptr);
-    else Log(L"Чёрный экран: осталось окон на основном мониторе — "+std::to_wstring(pending));
+    if(verifyFront)BlackRaiseFront(true);
+    if((checkOpera&&blackPass<lastPass)||(blackPass<2&&(pending||blackFront))){
+        blackCheckId=SetTimer(h,++blackSerial,nextDelay[blackPass++],nullptr);
+        if(blackCheckId)return;
+    }
+    BlackReportOpera();
+    if(pending)Log(L"Чёрный экран: осталось окон на основном мониторе — "+std::to_wstring(pending));
 }
 static void BlackEnd(){
     BlackCancelCheck();
@@ -2014,7 +2038,7 @@ static void BlackOpen(HWND h){
     oled::blackTransfer=oled::shift(pair,true);
     if(oled::blackTransfer){
         unsigned active=0,minimized=0;
-        for(const auto &s:oled::moved)if(s.opera){
+        for(const auto &s:oled::moved)if(s.opera&&!s.waiting){
             if(s.placement.showCmd==SW_SHOWMINIMIZED)++minimized;else ++active;
         }
         Log(L"Луна: Opera на основном — окон "+std::to_wstring(active)+L", свёрнуто "+std::to_wstring(minimized));
@@ -2911,9 +2935,9 @@ static void HandleCmd(HWND h, int c) {
         else if(c==Changes)MessageBoxW(h,history,L"История изменений",MB_TOPMOST);
         else if(c==Rollback){
             if(testMode||updBusy||oled::finish||oled::busy||oled::warning)return;
-            if(MessageBoxW(h,L"Установить версию 3.26 и перезапустить программу? Настройки останутся в реестре. Чёрный экран снова будет блокировать напоминания на обоих мониторах.",L"Возврат к 3.26",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
+            if(MessageBoxW(h,L"Установить версию 3.27 и перезапустить программу? Настройки останутся в реестре. Вернётся прежний способ переноса окон Opera.",L"Возврат к 3.27",MB_YESNO|MB_TOPMOST|MB_DEFBUTTON2)!=IDYES)return;
             if(updBusy||oled::finish||oled::busy)return;
-            rollback=true;updPopupPending=false;updVersion=L"3.26";updUrl=UPDATE_RAW L"release/Napominalka-3.26.exe";UpdStartDownload();
+            rollback=true;updPopupPending=false;updVersion=L"3.27";updUrl=UPDATE_RAW L"release/Napominalka-3.27.exe";UpdStartDownload();
             if(!updBusy){rollback=false;updVersion.clear();updUrl.clear();}
         }
         return;
@@ -3601,9 +3625,9 @@ static float HubSettings(const HubCtx &c, float x, float y, float w) {
     Btn(L"Загрузить из файла", L"После переустановки Windows", L"Загрузить…", M_IMPORT);
     Btn(L"Обновления", updVersion.empty() ? wstring(L"Сейчас версия " APP_VERSION) : L"Доступна версия " + updVersion,
         updVersion.empty() ? wstring(L"Проверить") : wstring(L"Обновить"), updVersion.empty() ? M_UPD_CHECK : M_UPD_NOW);
-    Btn(L"История изменений",L"Версии 3.3–3.27",L"Открыть",maintenance::Changes);
+    Btn(L"История изменений",L"Версии 3.3–3.28",L"Открыть",maintenance::Changes);
     Btn(L"Резервные копии",L"Настройки и статистика за 7 дней",L"Открыть папку",maintenance::Folder);
-    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.26…",maintenance::Rollback);
+    Btn(L"Вернуться к предыдущей версии",L"Настройки сохранятся",L"Вернуть 3.27…",maintenance::Rollback);
     Btn(L"Журнал событий", L"Когда приходили напоминания и что нажималось", L"Открыть", M_LOG);
     Btn(L"Выйти из программы", L"Напоминания перестанут приходить", L"Выход", M_EXIT);
     return y;
